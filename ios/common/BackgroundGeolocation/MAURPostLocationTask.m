@@ -36,7 +36,12 @@ withHttpHeaders:(NSMutableDictionary*)httpHeaders
     Reachability *reach;
     MAURBackgroundSync *uploader;
     BOOL hasConnectivity;
+    /** Consecutive 401 responses; any other HTTP response ends the streak. */
+    NSInteger consecutiveAuthFailures;
 }
+
+/** One 401 can be a server hiccup; this many in a row means the session is gone. */
+static const NSInteger MAUR_MAX_CONSECUTIVE_AUTH_FAILURES = 3;
 
 static MAURLocationTransform s_locationTransform = nil;
 
@@ -72,6 +77,10 @@ static MAURLocationTransform s_locationTransform = nil;
 - (void) start
 {
     hasConnectivity = YES;
+    // Forget 401 responses of an earlier start (possibly another user's session).
+    @synchronized (self) {
+        consecutiveAuthFailures = 0;
+    }
     [reach startNotifier];
 }
 
@@ -194,6 +203,31 @@ withHttpHeaders:(NSMutableDictionary*)httpHeaders
                             if (_delegate && [_delegate respondsToSelector:@selector(postLocationTaskHttpAuthorizationUpdates:)])
                             {
                                 [_delegate postLocationTaskHttpAuthorizationUpdates:self];
+                            }
+                        });
+                    }
+
+                    // Only HTTP responses count; a request without one (no network) is ignored.
+                    BOOL repeatedAuthFailures = NO;
+                    if (urlResponse != nil) {
+                        @synchronized (self) {
+                            if (statusCode == 401) {
+                                consecutiveAuthFailures++;
+                                if (consecutiveAuthFailures >= MAUR_MAX_CONSECUTIVE_AUTH_FAILURES) {
+                                    consecutiveAuthFailures = 0;
+                                    repeatedAuthFailures = YES;
+                                }
+                            } else {
+                                consecutiveAuthFailures = 0;
+                            }
+                        }
+                    }
+                    if (repeatedAuthFailures)
+                    {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (_delegate && [_delegate respondsToSelector:@selector(postLocationTaskRepeatedHttpAuthorizationFailures:)])
+                            {
+                                [_delegate postLocationTaskRepeatedHttpAuthorizationFailures:self];
                             }
                         });
                     }

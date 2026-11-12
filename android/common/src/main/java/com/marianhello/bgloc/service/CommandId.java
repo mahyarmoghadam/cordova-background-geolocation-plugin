@@ -34,4 +34,5 @@ public @interface CommandId {
     int START_HEADLESS_TASK = 7;
     int STOP_HEADLESS_TASK = 8;
     int EVALUATE_SCHEDULE = 9;
+    int STOP_AND_DISCARD_LOCATIONS = 10;
 }

@@ -16,6 +16,15 @@ public final class TrackingScheduleStore {
     private static final String PREFS = "bgloc_tracking_schedule";
     private static final String KEY_WINDOWS = "windows";
     private static final String KEY_ARMED = "armed";
+    /** App user the stored windows belong to (passed by the app with the windows). */
+    private static final String KEY_OWNER = "owner";
+    private static final String KEY_STOP_REASON = "stopReason";
+    private static final String KEY_STOP_OWNER = "stopOwner";
+
+    /** Stop of the user (notification or reminder Stop). Cleared by any valid start. */
+    public static final String STOP_REASON_USER = "user";
+    /** Stop after repeated HTTP 401 responses. Cleared by any valid start. */
+    public static final String STOP_REASON_AUTH = "auth";
 
     private TrackingScheduleStore() {}
 
@@ -47,10 +56,16 @@ public final class TrackingScheduleStore {
         }
     }
 
-    /** Validates and stores the windows JSON array. */
-    public static void save(Context context, String json) throws JSONException {
+    /** Validates and stores the windows JSON array of the given app user (null: unknown). */
+    public static void save(Context context, String json, Long owner) throws JSONException {
         String normalized = TrackingSchedule.fromJson(json).toJson();
-        prefs(context).edit().putString(KEY_WINDOWS, normalized).apply();
+        SharedPreferences.Editor editor = prefs(context).edit().putString(KEY_WINDOWS, normalized);
+        if (owner != null) {
+            editor.putLong(KEY_OWNER, owner);
+        } else {
+            editor.remove(KEY_OWNER);
+        }
+        editor.apply();
     }
 
     public static boolean isArmed(Context context) {
@@ -60,5 +75,51 @@ public final class TrackingScheduleStore {
     public static void setArmed(Context context, boolean armed) {
         // commit(): the flag must survive a process kill right after the write.
         prefs(context).edit().putBoolean(KEY_ARMED, armed).commit();
+    }
+
+    /** Records why tracking stopped, together with the owner of the current windows. */
+    public static synchronized void setStopReason(Context context, String reason) {
+        SharedPreferences prefs = prefs(context);
+        SharedPreferences.Editor editor = prefs.edit().putString(KEY_STOP_REASON, reason);
+        if (prefs.contains(KEY_OWNER)) {
+            editor.putLong(KEY_STOP_OWNER, prefs.getLong(KEY_OWNER, 0));
+        } else {
+            editor.remove(KEY_STOP_OWNER);
+        }
+        // commit(): the reason must survive the process being killed right after the stop.
+        editor.commit();
+    }
+
+    public static String getStopReason(Context context) {
+        return prefs(context).getString(KEY_STOP_REASON, null);
+    }
+
+    /** Owner of the windows when tracking stopped; null when unknown. */
+    public static Long getStopOwner(Context context) {
+        SharedPreferences prefs = prefs(context);
+        return prefs.contains(KEY_STOP_OWNER) ? prefs.getLong(KEY_STOP_OWNER, 0) : null;
+    }
+
+    public static synchronized void clearStopReason(Context context) {
+        SharedPreferences prefs = prefs(context);
+        if (prefs.contains(KEY_STOP_REASON) || prefs.contains(KEY_STOP_OWNER)) {
+            prefs.edit().remove(KEY_STOP_REASON).remove(KEY_STOP_OWNER).commit();
+        }
+    }
+
+    /**
+     * Clears the stop reason only while it still belongs to the given owner, so a late request
+     * for an earlier user cannot clear a newer user's stop.
+     */
+    public static synchronized boolean clearStopReasonIfOwner(Context context, Long owner) {
+        if (getStopReason(context) == null) {
+            return false;
+        }
+        Long current = getStopOwner(context);
+        if (owner == null ? current != null : !owner.equals(current)) {
+            return false;
+        }
+        clearStopReason(context);
+        return true;
     }
 }

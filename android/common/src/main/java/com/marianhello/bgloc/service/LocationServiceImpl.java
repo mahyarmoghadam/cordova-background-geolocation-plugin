@@ -230,6 +230,11 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                     }
 
                     @Override
+                    public void onRepeatedHttpAuthorizationFailures() {
+                        handleRepeatedHttpAuthorizationFailures();
+                    }
+
+                    @Override
                     public void onSyncRequested() {
                         SyncService.sync(mSyncAccount, mResolver.getAuthority(), false);
                     }
@@ -373,6 +378,10 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                 case CommandId.STOP:
                     stop();
                     break;
+                case CommandId.STOP_AND_DISCARD_LOCATIONS:
+                    stopAndDiscardLocations(arg instanceof String
+                            ? (String) arg : TrackingScheduleStore.STOP_REASON_USER);
+                    break;
                 case CommandId.CONFIGURE:
                     configure((Config) arg);
                     break;
@@ -418,6 +427,8 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         }
 
         TrackingScheduleStore.setArmed(this, true);
+        // Every valid start (app, schedule alarm, boot, system restart) ends an earlier stop.
+        TrackingScheduleStore.clearStopReason(this);
         TrackingSchedule schedule = TrackingScheduleStore.load(this);
         long now = System.currentTimeMillis();
         if (!schedule.isAllowed(now)) {
@@ -430,6 +441,7 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
 
         mPostLocationTask.setConfig(mConfig);
         mPostLocationTask.clearQueue();
+        mPostLocationTask.resetAuthFailures();
 
         LocationProviderFactory spf = sLocationProviderFactory != null
                 ? sLocationProviderFactory : new LocationProviderFactory(this);
@@ -505,7 +517,8 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                     config.getNotificationText(),
                     config.getLargeNotificationIcon(),
                     config.getSmallNotificationIcon(),
-                    config.getNotificationIconColor());
+                    config.getNotificationIconColor(),
+                    ReminderHelper.resolveStopLabel(config));
 
             try {
                 super.startForeground(NOTIFICATION_ID, notification);
@@ -612,7 +625,8 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                         config.getNotificationText(),
                         config.getLargeNotificationIcon(),
                         config.getSmallNotificationIcon(),
-                        config.getNotificationIconColor());
+                        config.getNotificationIconColor(),
+                        ReminderHelper.resolveStopLabel(config));
                 super.startForeground(NOTIFICATION_ID, notification);
             } catch (RuntimeException e) {
                 logger.debug("startForeground before standby not possible", e);
@@ -714,7 +728,8 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                                     mConfig.getNotificationText(),
                                     mConfig.getLargeNotificationIcon(),
                                     mConfig.getSmallNotificationIcon(),
-                                    mConfig.getNotificationIconColor());
+                                    mConfig.getNotificationIconColor(),
+                                    ReminderHelper.resolveStopLabel(mConfig));
 
                             NotificationManager notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                             notificationManager.notify(NOTIFICATION_ID, notification);
@@ -990,6 +1005,34 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
 
     public void handleHttpAuthorizationUpdates() {
         broadcastMessage(MSG_ON_HTTP_AUTHORIZATION);
+    }
+
+    /**
+     * The session is gone, so GPS would only drain the battery until the app is opened.
+     * The app starts tracking again after a successful login. Posted: the upload thread
+     * must not stop the service inline.
+     */
+    public void handleRepeatedHttpAuthorizationFailures() {
+        mServiceHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                logger.warn("Repeated HTTP 401 responses: stopping and disarming tracking");
+                stopAndDiscardLocations(TrackingScheduleStore.STOP_REASON_AUTH);
+            }
+        });
+    }
+
+    /**
+     * Stop of the user or of the session (notification Stop, reminder Stop, repeated 401s):
+     * stop() disarms the schedule and cancels its alarm; queued locations are dropped so they
+     * cannot be uploaded later with another user's session. The reason is persisted for the
+     * app (checkStatus); JS gets the usual stop event.
+     */
+    public synchronized void stopAndDiscardLocations(String reason) {
+        TrackingScheduleStore.setStopReason(this, reason);
+        mPostLocationTask.clearQueue();
+        mLocationDAO.deleteAllLocations();
+        stop();
     }
 
     /**

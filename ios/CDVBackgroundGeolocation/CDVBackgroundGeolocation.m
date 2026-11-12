@@ -250,6 +250,10 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
         [dict setObject:[NSNumber numberWithBool:locationServicesEnabled] forKey:@"hasPermissions"]; // @deprecated
         [dict setObject:[NSNumber numberWithBool:locationServicesEnabled] forKey:@"locationServicesEnabled"];
         [dict setObject:[NSNumber numberWithInteger:authorizationStatus] forKey:@"authorization"];
+        NSString *stopReason = [MAURTrackingSchedule stopReason];
+        NSNumber *stopOwner = [MAURTrackingSchedule stopReasonOwner];
+        [dict setObject:(stopReason ?: (id)[NSNull null]) forKey:@"stopReason"];
+        [dict setObject:(stopOwner ?: (id)[NSNull null]) forKey:@"stopReasonOwner"];
         CDVPluginResult* result = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:dict];
         [self.commandDelegate sendPluginResult:result callbackId:command.callbackId];
     }];
@@ -454,7 +458,8 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
     NSLog(@"%@ #%@", TAG, @"setTrackingWindows");
     [self.commandDelegate runInBackground:^{
         NSArray *windows = [command argumentAtIndex:0 withDefault:@[] andClass:[NSArray class]];
-        [MAURTrackingSchedule saveWindows:windows];
+        NSNumber *owner = [command argumentAtIndex:1 withDefault:nil andClass:[NSNumber class]];
+        [MAURTrackingSchedule saveWindows:windows owner:owner];
         [facade evaluateSchedule];
         CDVPluginResult* result = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK];
         [self.commandDelegate sendPluginResult:result callbackId:command.callbackId];
@@ -644,6 +649,23 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
     [self sendEvent:@"stop"];
 }
 
+- (void) clearStopReason:(CDVInvokedUrlCommand*)command
+{
+    [self.commandDelegate runInBackground:^{
+        NSNumber *owner = [command argumentAtIndex:0 withDefault:nil andClass:[NSNumber class]];
+        [MAURTrackingSchedule clearStopReasonIfOwner:owner];
+        CDVPluginResult* result = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK];
+        [self.commandDelegate sendPluginResult:result callbackId:command.callbackId];
+    }];
+}
+
+- (void) onStoppedAfterAuthorizationFailures
+{
+    NSLog(@"%@ %@", TAG, @"stopped after repeated authorization failures");
+    [reminderHelper cancelReminder];
+    [self sendEvent:@"stop"];
+}
+
 - (void) onLocationResume
 {
     NSLog(@"%@ %@", TAG, @"location updates resumed");
@@ -743,8 +765,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         }
 
         if ([reminderHelper isStopActionIdentifier:actionIdentifier]) {
-            NSError *stopError = nil;
-            [facade stop:&stopError];
+            [facade stopAndDiscardLocationsWithReason:@"user"];
             [reminderHelper cancelReminder];
             [self sendEvent:@"stop"];
         } else if (@available(iOS 10.0, *)) {

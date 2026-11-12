@@ -1,5 +1,6 @@
 package com.marianhello.bgloc.sync;
 
+import com.marianhello.bgloc.reminder.ReminderHelper;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -49,7 +50,7 @@ public class NotificationHelper {
             return iconColor;
         }
 
-        public Notification getNotification(String title, String text, String largeIcon, String smallIcon, String color) {
+        public Notification getNotification(String title, String text, String largeIcon, String smallIcon, String color, String stopLabel) {
             Context appContext = mContext.getApplicationContext();
 
             // Build a Notification required for running service in foreground.
@@ -87,6 +88,9 @@ public class NotificationHelper {
                 PendingIntent contentIntent = PendingIntent.getActivity(appContext, 0, launchIntent, flags);
                 builder.setContentIntent(contentIntent);
             }
+
+            // Stops and disarms tracking without opening the app (same path as the reminder's Stop).
+            builder.addAction(0, stopLabel, ReminderHelper.trackingNotificationStopIntent(appContext));
 
             Notification notification = builder.build();
             notification.flags |= Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE | Notification.FLAG_NO_CLEAR;

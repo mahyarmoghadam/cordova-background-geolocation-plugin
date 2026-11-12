@@ -100,6 +100,12 @@ public class LocationServiceProxy implements LocationService, LocationServiceInf
         executeIntentCommand(intent, true);
     }
 
+    /** Stop with a persisted reason (TrackingScheduleStore.STOP_REASON_*); drops queued locations. */
+    public void stopAndDiscardLocations(String reason) {
+        Intent intent = mIntentBuilder.setCommand(CommandId.STOP_AND_DISCARD_LOCATIONS, reason).build();
+        executeIntentCommand(intent, true);
+    }
+
     @Override
     public void stopForeground() {
         Intent intent = mIntentBuilder.setCommand(CommandId.STOP_FOREGROUND).build();

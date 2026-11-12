@@ -50,6 +50,8 @@ typedef NS_ENUM(NSInteger, MAUROperationalMode) {
 @optional
 /** Called when the facade enters (YES) or leaves (NO) schedule standby. */
 - (void) onTrackingStandbyChanged:(BOOL)standby;
+/** Tracking was stopped (disarmed) after repeated HTTP 401 responses. */
+- (void) onStoppedAfterAuthorizationFailures;
 
 @end
 

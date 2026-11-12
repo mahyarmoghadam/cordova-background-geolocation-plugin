@@ -504,6 +504,15 @@ export interface ServiceStatus {
   /** TRUE if service is running. */
   isRunning: boolean;
 
+  /**
+   * Why tracking was stopped natively, persisted until the next valid start:
+   * 'user' (notification or reminder Stop) or 'auth' (repeated HTTP 401). null otherwise.
+   */
+  stopReason?: 'user' | 'auth' | null;
+
+  /** Owner passed with setTrackingWindows when the stop happened; null when unknown. */
+  stopReasonOwner?: number | null;
+
   /** TRUE if location services are enabled */
   locationServicesEnabled: boolean;
 
@@ -653,7 +662,14 @@ export interface BackgroundGeolocationPlugin {
    * Never calling this method keeps the plugin unrestricted.
    * Platform: iOS, Android
    */
-  setTrackingWindows(windows: TrackingWindow[]): Promise<void>;
+  setTrackingWindows(windows: TrackingWindow[], owner?: number | null): Promise<void>;
+
+  /**
+   * Clears the stop reason while it still belongs to owner (compare-and-clear).
+   *
+   * Platform: Android, iOS
+   */
+  clearStopReason(owner: number | null): Promise<void>;
 
   /**
    * One time location check to get current location of the device.

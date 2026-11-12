@@ -5,11 +5,20 @@
 #import "MAURTrackingSchedule.h"
 
 static NSString * const kWindowsKey = @"MAURTrackingWindows";
+static NSString * const kOwnerKey = @"MAURTrackingWindowsOwner";
+static NSString * const kStopReasonKey = @"MAURTrackingStopReason";
+static NSString * const kStopOwnerKey = @"MAURTrackingStopOwner";
 
 @implementation MAURTrackingSchedule
 
-+ (void) saveWindows:(NSArray<NSDictionary*>*)windows
++ (void) saveWindows:(NSArray<NSDictionary*>*)windows owner:(NSNumber*)owner
 {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([owner isKindOfClass:[NSNumber class]]) {
+        [defaults setObject:owner forKey:kOwnerKey];
+    } else {
+        [defaults removeObjectForKey:kOwnerKey];
+    }
     NSMutableArray *valid = [NSMutableArray array];
     for (NSDictionary *w in windows ?: @[]) {
         if (![w isKindOfClass:[NSDictionary class]]) continue;
@@ -25,6 +34,55 @@ static NSString * const kWindowsKey = @"MAURTrackingWindows";
         return [startA compare:startB];
     }];
     [[NSUserDefaults standardUserDefaults] setObject:valid forKey:kWindowsKey];
+}
+
++ (void) setStopReason:(NSString*)reason
+{
+    @synchronized (self) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setObject:reason forKey:kStopReasonKey];
+        id owner = [defaults objectForKey:kOwnerKey];
+        if (owner != nil) {
+            [defaults setObject:owner forKey:kStopOwnerKey];
+        } else {
+            [defaults removeObjectForKey:kStopOwnerKey];
+        }
+        // Must survive the app being terminated right after the stop.
+        [defaults synchronize];
+    }
+}
+
++ (NSString*) stopReason
+{
+    return [[NSUserDefaults standardUserDefaults] stringForKey:kStopReasonKey];
+}
+
++ (NSNumber*) stopReasonOwner
+{
+    id owner = [[NSUserDefaults standardUserDefaults] objectForKey:kStopOwnerKey];
+    return [owner isKindOfClass:[NSNumber class]] ? owner : nil;
+}
+
++ (void) clearStopReason
+{
+    @synchronized (self) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults removeObjectForKey:kStopReasonKey];
+        [defaults removeObjectForKey:kStopOwnerKey];
+        [defaults synchronize];
+    }
+}
+
++ (void) clearStopReasonIfOwner:(NSNumber*)owner
+{
+    @synchronized (self) {
+        if ([self stopReason] == nil) return;
+        NSNumber *current = [self stopReasonOwner];
+        BOOL same = (owner == nil && current == nil) || (owner != nil && current != nil && [owner isEqualToNumber:current]);
+        if (same) {
+            [self clearStopReason];
+        }
+    }
 }
 
 + (NSArray<NSArray<NSNumber*>*>*) windows

@@ -129,11 +129,23 @@ var BackgroundGeolocation = {
       .then(function (granted) { return !!granted; });
   },
 
-  setTrackingWindows: function (windows, success, failure) {
+  setTrackingWindows: function (windows, owner, success, failure) {
+    if (typeof owner === 'function') { // legacy (windows, success, failure)
+      failure = success;
+      success = owner;
+      owner = null;
+    }
     return execWithPromise(success,
       failure,
       'setTrackingWindows',
-      [windows || []]);
+      [windows || [], owner == null ? null : owner]);
+  },
+
+  clearStopReason: function (owner, success, failure) {
+    return execWithPromise(success,
+      failure,
+      'clearStopReason',
+      [owner == null ? null : owner]);
   },
 
   switchMode: function (mode, success, failure) {

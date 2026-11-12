@@ -90,6 +90,7 @@ public class BackgroundGeolocationPlugin extends CordovaPlugin implements Plugin
     public static final String ACTION_FORCE_SYNC = "forceSync";
     public static final String ACTION_SNOOZE_REMINDER = "snoozeReminder";
     public static final String ACTION_SET_TRACKING_WINDOWS = "setTrackingWindows";
+    public static final String ACTION_CLEAR_STOP_REASON = "clearStopReason";
     public static final String ACTION_HAS_BACKGROUND_LOCATION_PERMISSION = "hasBackgroundLocationPermission";
     public static final String ACTION_REQUEST_BACKGROUND_LOCATION_PERMISSION = "requestBackgroundLocationPermission";
     public static final String ACTION_CAN_SCHEDULE_EXACT_ALARMS = "canScheduleExactAlarms";
@@ -450,12 +451,22 @@ public class BackgroundGeolocationPlugin extends CordovaPlugin implements Plugin
                 public void run() {
                     try {
                         JSONArray windows = data.optJSONArray(0);
-                        TrackingScheduleStore.save(getContext(), windows != null ? windows.toString() : "[]");
+                        Long owner = data.isNull(1) ? null : data.optLong(1);
+                        TrackingScheduleStore.save(getContext(), windows != null ? windows.toString() : "[]", owner);
                         ScheduleEvaluator.evaluate(getContext(), true);
                         callbackContext.success();
                     } catch (Exception e) {
                         callbackContext.sendPluginResult(ErrorPluginResult.from("Set tracking windows failed", e, PluginException.SERVICE_ERROR));
                     }
+                }
+            });
+            return true;
+        } else if (ACTION_CLEAR_STOP_REASON.equals(action)) {
+            runOnWebViewThread(new Runnable() {
+                public void run() {
+                    Long owner = data.isNull(0) ? null : data.optLong(0);
+                    TrackingScheduleStore.clearStopReasonIfOwner(getContext(), owner);
+                    callbackContext.success();
                 }
             });
             return true;
@@ -838,6 +849,10 @@ public class BackgroundGeolocationPlugin extends CordovaPlugin implements Plugin
         json.put("hasPermissions", facade.hasPermissions()); //@Deprecated
         json.put("locationServicesEnabled", facade.locationServicesEnabled());
         json.put("authorization", facade.getAuthorizationStatus());
+        String stopReason = TrackingScheduleStore.getStopReason(getContext());
+        Long stopOwner = TrackingScheduleStore.getStopOwner(getContext());
+        json.put("stopReason", stopReason != null ? stopReason : JSONObject.NULL);
+        json.put("stopReasonOwner", stopOwner != null ? stopOwner : JSONObject.NULL);
 
         return json;
     }

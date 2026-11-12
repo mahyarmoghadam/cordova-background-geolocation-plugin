@@ -1,5 +1,6 @@
 package com.marianhello.bgloc.reminder;
 
+import com.marianhello.bgloc.schedule.TrackingScheduleStore;
 import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationManager;
@@ -27,6 +28,7 @@ import com.marianhello.logging.LoggerManager;
 public final class ReminderHelper {
     public static final String ACTION_SHOW_REMINDER = "com.marianhello.bgloc.ACTION_SHOW_REMINDER";
     public static final String ACTION_STOP = "com.marianhello.bgloc.ACTION_REMINDER_STOP";
+    private static final int TRACKING_NOTIFICATION_STOP_REQUEST_CODE = 4;
     public static final String ACTION_SNOOZE = "com.marianhello.bgloc.ACTION_REMINDER_SNOOZE";
     public static final String ACTION_MUTE = "com.marianhello.bgloc.ACTION_REMINDER_MUTE";
     public static final String ACTION_TAP = "com.marianhello.bgloc.ACTION_REMINDER_TAP";
@@ -185,9 +187,7 @@ public final class ReminderHelper {
             builder.setContentIntent(contentIntent);
         }
 
-        String stopLabel = config.hasStillTrackingReminderStopLabel() && config.getStillTrackingReminderStopLabel() != Config.NullString
-            ? config.getStillTrackingReminderStopLabel()
-            : "Stop";
+        String stopLabel = resolveStopLabel(config);
         String snoozeLabel = config.hasStillTrackingReminderSnoozeLabel() && config.getStillTrackingReminderSnoozeLabel() != Config.NullString
             ? config.getStillTrackingReminderSnoozeLabel()
             : "Snooze";
@@ -291,7 +291,22 @@ public final class ReminderHelper {
     static void sendStopCommand(Context context) {
         // Use proxy to route stop command through existing service helper
         LocationServiceProxy proxy = new LocationServiceProxy(context.getApplicationContext());
-        proxy.stop();
+        proxy.stopAndDiscardLocations(TrackingScheduleStore.STOP_REASON_USER);
+    }
+
+    /** Label of the Stop action, shared by the reminder and the tracking notification. */
+    public static String resolveStopLabel(Config config) {
+        return config != null && config.hasStillTrackingReminderStopLabel() && config.getStillTrackingReminderStopLabel() != Config.NullString
+            ? config.getStillTrackingReminderStopLabel()
+            : "Stop";
+    }
+
+    /**
+     * Stop action of the ongoing tracking notification; handled like the reminder's Stop.
+     * Own request code: the reminder recreates its Stop intent with FLAG_CANCEL_CURRENT.
+     */
+    public static PendingIntent trackingNotificationStopIntent(Context context) {
+        return pendingIntent(context, ACTION_STOP, TRACKING_NOTIFICATION_STOP_REQUEST_CODE, PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
     private static void scheduleAlarm(AlarmManager am, Config config, long triggerAt, PendingIntent pi) {

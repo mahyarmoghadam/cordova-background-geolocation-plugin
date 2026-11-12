@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class PostLocationTask {
     private final LocationDAO mLocationDAO;
+    private final AuthFailureCounter mAuthFailures = new AuthFailureCounter();
     private final PostLocationTaskListener mTaskListener;
     private final ConnectivityListener mConnectivityListener;
 
@@ -44,6 +45,8 @@ public class PostLocationTask {
         void onSyncRequested();
         void onRequestedAbortUpdates();
         void onHttpAuthorizationUpdates();
+        /** Several 401 responses in a row (see AuthFailureCounter). */
+        void onRepeatedHttpAuthorizationFailures();
     }
 
     /** Optional gate checked right before uploading (e.g. tracking windows). */
@@ -76,6 +79,11 @@ public class PostLocationTask {
 
     public void setHasConnectivity(boolean hasConnectivity) {
         mHasConnectivity = hasConnectivity;
+    }
+
+    /** Forgets 401 responses of an earlier start (possibly another user's session). */
+    public void resetAuthFailures() {
+        mAuthFailures.reset();
     }
 
     public void clearQueue() {
@@ -190,6 +198,10 @@ public class PostLocationTask {
         if (responseCode == 401) {
             if (mTaskListener != null)
                 mTaskListener.onHttpAuthorizationUpdates();
+        }
+
+        if (mAuthFailures.onResponse(responseCode) && mTaskListener != null) {
+            mTaskListener.onRepeatedHttpAuthorizationFailures();
         }
 
         // All 2xx statuses are okay

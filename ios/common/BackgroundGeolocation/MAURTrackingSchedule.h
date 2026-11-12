@@ -9,7 +9,15 @@
  * Never set = unrestricted; empty array = tracking blocked.
  */
 @interface MAURTrackingSchedule : NSObject
-+ (void) saveWindows:(NSArray<NSDictionary*>*)windows;
++ (void) saveWindows:(NSArray<NSDictionary*>*)windows owner:(NSNumber*)owner;
+
+/** Why tracking stopped ("user" / "auth"), with the windows owner at that time. */
++ (void) setStopReason:(NSString*)reason;
++ (NSString*) stopReason;
++ (NSNumber*) stopReasonOwner;
++ (void) clearStopReason;
+/** Clears only while the reason still belongs to owner (a stale call cannot clear a newer stop). */
++ (void) clearStopReasonIfOwner:(NSNumber*)owner;
 + (BOOL) isAllowedAt:(NSDate*)date;
 + (NSDate*) currentWindowEndAt:(NSDate*)date;
 + (NSDate*) nextWindowStartAfter:(NSDate*)date;

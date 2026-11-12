@@ -19,6 +19,8 @@
 @optional
 - (void)postLocationTaskRequestedAbortUpdates:(MAURPostLocationTask * _Nonnull)task;
 - (void)postLocationTaskHttpAuthorizationUpdates:(MAURPostLocationTask * _Nonnull)task;
+/** Several 401 responses in a row: the session is gone. */
+- (void)postLocationTaskRepeatedHttpAuthorizationFailures:(MAURPostLocationTask * _Nonnull)task;
 
 @end
 

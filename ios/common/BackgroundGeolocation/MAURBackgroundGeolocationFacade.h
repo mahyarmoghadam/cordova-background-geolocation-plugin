@@ -23,6 +23,8 @@
 - (BOOL) configure:(MAURConfig*)config error:(NSError * __autoreleasing *)outError;
 - (BOOL) start:(NSError * __autoreleasing *)outError;
 - (BOOL) stop:(NSError * __autoreleasing *)outError;
+/** Stop of the user ("user") or of the session ("auth"): persist the reason, stop, drop locations. */
+- (void) stopAndDiscardLocationsWithReason:(NSString*)reason;
 - (BOOL) locationServicesEnabled;
 - (MAURLocationAuthorizationStatus) authorizationStatus;
 - (BOOL) isStarted;

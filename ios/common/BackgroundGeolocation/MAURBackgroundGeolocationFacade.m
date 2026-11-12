@@ -202,6 +202,7 @@ FMDBLogger *sqliteLogger;
 
     if (![MAURTrackingSchedule isAllowedAt:[NSDate date]]) {
         isStarted = YES; // armed; real tracking starts at the next window
+        [MAURTrackingSchedule clearStopReason]; // a valid start ends an earlier stop
         [self enterStandbyStoppingProvider:NO notify:YES];
         return YES;
     }
@@ -238,6 +239,7 @@ FMDBLogger *sqliteLogger;
         return NO;
     }
 
+    [MAURTrackingSchedule clearStopReason]; // a valid start ends an earlier stop
     [self scheduleTimerForDate:[MAURTrackingSchedule currentWindowEndAt:[NSDate date]]];
 
     return isStarted;
@@ -845,6 +847,29 @@ FMDBLogger *sqliteLogger;
     if (_delegate && [_delegate respondsToSelector:@selector(onHttpAuthorization)])
     {
         [_delegate onHttpAuthorization];
+    }
+}
+
+/**
+ * Stop of the user or of the session (reminder Stop, repeated 401s): stops like stop: (no
+ * more significant-change relaunches) and drops the stored locations, which could otherwise
+ * be uploaded later with another user's session.
+ */
+- (void) stopAndDiscardLocationsWithReason:(NSString*)reason
+{
+    [MAURTrackingSchedule setStopReason:reason];
+    [self stop:nil];
+    [[MAURSQLiteLocationDAO sharedInstance] deleteAllLocations:nil];
+}
+
+/** The session is gone: GPS would only drain the battery. Tracking restarts after a login. */
+- (void) postLocationTaskRepeatedHttpAuthorizationFailures:(MAURPostLocationTask *)task
+{
+    DDLogWarn(@"%@ Repeated HTTP 401 responses: stopping tracking", TAG);
+    [self stopAndDiscardLocationsWithReason:@"auth"];
+    if (_delegate && [_delegate respondsToSelector:@selector(onStoppedAfterAuthorizationFailures)])
+    {
+        [_delegate onStoppedAfterAuthorizationFailures];
     }
 }
 
