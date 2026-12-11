@@ -29,6 +29,11 @@
 - (MAURLocationAuthorizationStatus) authorizationStatus;
 - (BOOL) isStarted;
 - (BOOL) isStandby;
+/**
+ * A relaunch while disarmed: stops what iOS keeps across app termination (significant-change
+ * and region monitoring), so a stopped app is not woken again. Changes no persisted state.
+ */
+- (void) stopSystemLocationMonitoring;
 /** Re-applies the stored tracking windows (enter/leave standby, reschedule the end timer). */
 - (void) evaluateSchedule;
 - (void) showAppSettings;

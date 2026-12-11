@@ -114,6 +114,8 @@ export interface ConfigureOptions {
 
   /**
    * Start background service on device boot.
+   * In this fork a boot only resumes tracking that is still armed (never after stop()), so this
+   * option has no effect of its own: armed tracking resumes at boot either way.
    *
    * Platform: Android
    * Provider: all
@@ -608,10 +610,13 @@ export interface BackgroundGeolocationPlugin {
   start(): Promise<void>;
 
   /**
-   * Stop background geolocation.
+   * Stop background geolocation. Every stop disarms native: no tracking, no window starts and
+   * no resume after a system restart or relaunch until the next start().
+   * reason 'user' is persisted before stopping and only tells the app, on its next launch, that
+   * the user stopped (checkStatus reports stopReason 'user' until the next start()).
    * Platform: iOS, Android
    */
-  stop(): Promise<void>;
+  stop(reason?: 'user'): Promise<void>;
 
   /**
    * Snooze the still-tracking reminder if tracking is active and no reminder is already scheduled.

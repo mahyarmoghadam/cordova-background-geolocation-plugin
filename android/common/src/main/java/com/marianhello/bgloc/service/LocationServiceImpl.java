@@ -324,8 +324,9 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
             @Override
             public void run() {
                 if (intent == null) {
-                    // when service was killed and restarted we will restart service
-                    // (system restart, not a user action: a failed start must not disarm)
+                    // START_STICKY restart after the process died (e.g. killed right after a
+                    // Stop). A system start, not a user action: start() resumes only tracking
+                    // that is still armed and never re-arms a stopped one.
                     mScheduleStart = true;
                     mForegroundStartPending = true;
                     start();
@@ -344,8 +345,9 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                     LocationServiceIntentBuilder.Command cmd = getCommand(intent);
                     processCommand(cmd.getId(), cmd.getArgument());
                 } else {
-                    // Could be a BOOT-event, or the OS just randomly restarted the service...
-                    mScheduleStart = false;
+                    // An intent without a command (the OS restarting the service): a system
+                    // start, so start() only resumes armed tracking.
+                    mScheduleStart = true;
                     mForegroundStartPending = true;
                     startForegroundService();
                 }
@@ -371,8 +373,9 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                     start();
                     break;
                 case CommandId.START_FOREGROUND_SERVICE:
-                    mScheduleStart = ScheduleEvaluator.START_ORIGIN_SCHEDULE.equals(arg);
                     mForegroundStartPending = true;
+                    // A window start is a system start; no origin is the app's own start.
+                    mScheduleStart = ScheduleEvaluator.START_ORIGIN_SCHEDULE.equals(arg);
                     startForegroundService();
                     break;
                 case CommandId.STOP:
@@ -415,6 +418,13 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
             return;
         }
 
+        if (mScheduleStart && !TrackingScheduleStore.isArmed(this)) {
+            // Window start, boot or restart after the process died, but tracking was stopped
+            // (Stop, logout, session stop): only an explicit app start may arm it again.
+            stayStopped("System or schedule start while disarmed");
+            return;
+        }
+
         if (!hasRequiredLocationPermissions()) {
             handlePermissionDenied("Location permission missing. Service start aborted.");
             return;
@@ -426,9 +436,12 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
             // TODO: throw JSONException if config cannot be obtained from db
         }
 
-        TrackingScheduleStore.setArmed(this, true);
-        // Every valid start (app, schedule alarm, boot, system restart) ends an earlier stop.
-        TrackingScheduleStore.clearStopReason(this);
+        if (!mScheduleStart) {
+            // Only an explicit app start arms tracking and ends an earlier stop. A system start
+            // got here armed, so there is no stop reason to clear.
+            TrackingScheduleStore.setArmed(this, true);
+            TrackingScheduleStore.clearStopReason(this);
+        }
         TrackingSchedule schedule = TrackingScheduleStore.load(this);
         long now = System.currentTimeMillis();
         if (!schedule.isAllowed(now)) {
@@ -613,10 +626,36 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         mLocationDAO.deleteAllLocations();
         ScheduleAlarm.scheduleAt(this, schedule.nextWindowStart(System.currentTimeMillis()));
 
-        // A service started with startForegroundService() must call startForeground() before stopping.
-        // super.startForeground() on purpose: this.startForeground() would call stop() (disarm) on failure.
-        // Only when that obligation is pending: a normal app launch outside hours (startService)
-        // must not flash the tracking notification.
+        answerPendingForegroundStart();
+        stopForeground(true);
+        mIsInForeground = false;
+        boolean wasRunning = sIsRunning;
+        sIsRunning = false;
+        stopSelf();
+        if (wasRunning) {
+            broadcastMessage(MSG_ON_SERVICE_STOPPED);
+        }
+    }
+
+    /**
+     * A launch while disarmed: no location updates, no alarm, no stop-reason change.
+     * Must run on the service handler thread.
+     */
+    private synchronized void stayStopped(String why) {
+        logger.info("{}: staying stopped", why);
+        answerPendingForegroundStart();
+        stopForeground(true);
+        mIsInForeground = false;
+        stopSelf();
+    }
+
+    /**
+     * A service launched with startForegroundService() must call startForeground() before it
+     * stops, or Android raises an error. Only then the notification is posted (and removed right
+     * after by the caller); plain startService() launches must not flash it. super.startForeground()
+     * on purpose: this.startForeground() calls stop() (disarm) on failure.
+     */
+    private void answerPendingForegroundStart() {
         if (!mIsInForeground && mForegroundStartPending) {
             try {
                 Config config = getConfig();
@@ -629,22 +668,22 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                         ReminderHelper.resolveStopLabel(config));
                 super.startForeground(NOTIFICATION_ID, notification);
             } catch (RuntimeException e) {
-                logger.debug("startForeground before standby not possible", e);
+                logger.debug("startForeground before stopping not possible", e);
             }
         }
         mForegroundStartPending = false;
-        stopForeground(true);
-        mIsInForeground = false;
-        boolean wasRunning = sIsRunning;
-        sIsRunning = false;
-        stopSelf();
-        if (wasRunning) {
-            broadcastMessage(MSG_ON_SERVICE_STOPPED);
-        }
     }
 
     /** EVALUATE_SCHEDULE command (alarm at window start/end or new windows from JS). */
     private synchronized void evaluateSchedule() {
+        if (!TrackingScheduleStore.isArmed(this)) {
+            // A stop raced with this command: no alarm, no start. A running service gets the
+            // STOP command next.
+            if (!sIsRunning) {
+                stopSelf();
+            }
+            return;
+        }
         TrackingSchedule schedule = TrackingScheduleStore.load(this);
         long now = System.currentTimeMillis();
         if (!schedule.isAllowed(now)) {

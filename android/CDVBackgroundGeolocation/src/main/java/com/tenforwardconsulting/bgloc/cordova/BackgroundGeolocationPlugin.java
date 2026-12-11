@@ -196,9 +196,10 @@ public class BackgroundGeolocationPlugin extends CordovaPlugin implements Plugin
 
             return true;
         } else if (ACTION_STOP.equals(action)) {
+            final String reason = data != null && data.length() > 0 ? data.optString(0, null) : null;
             runOnWebViewThread(new Runnable() {
                 public void run() {
-                    facade.stop();
+                    facade.stop(reason);
                     callbackContext.success();
                 }
             });
@@ -455,7 +456,9 @@ public class BackgroundGeolocationPlugin extends CordovaPlugin implements Plugin
                         TrackingScheduleStore.save(getContext(), windows != null ? windows.toString() : "[]", owner);
                         ScheduleEvaluator.evaluate(getContext(), true);
                         callbackContext.success();
-                    } catch (Exception e) {
+                    } catch (Throwable e) {
+                        // Throwable, not Exception: the app sends windows one call at a time and
+                        // waits for this answer, so it must come even for an Error.
                         callbackContext.sendPluginResult(ErrorPluginResult.from("Set tracking windows failed", e, PluginException.SERVICE_ERROR));
                     }
                 }

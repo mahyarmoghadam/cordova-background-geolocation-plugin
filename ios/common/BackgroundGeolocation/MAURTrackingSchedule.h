@@ -18,6 +18,12 @@
 + (void) clearStopReason;
 /** Clears only while the reason still belongs to owner (a stale call cannot clear a newer stop). */
 + (void) clearStopReasonIfOwner:(NSNumber*)owner;
+/**
+ * Persisted armed state (survives the app being killed): YES after a valid start, NO after any
+ * stop. A system relaunch on a location event resumes tracking only while armed.
+ */
++ (void) setArmed:(BOOL)armed;
++ (BOOL) isArmed;
 + (BOOL) isAllowedAt:(NSDate*)date;
 + (NSDate*) currentWindowEndAt:(NSDate*)date;
 + (NSDate*) nextWindowStartAfter:(NSDate*)date;

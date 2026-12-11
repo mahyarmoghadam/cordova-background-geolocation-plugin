@@ -202,6 +202,7 @@ FMDBLogger *sqliteLogger;
 
     if (![MAURTrackingSchedule isAllowedAt:[NSDate date]]) {
         isStarted = YES; // armed; real tracking starts at the next window
+        [MAURTrackingSchedule setArmed:YES];
         [MAURTrackingSchedule clearStopReason]; // a valid start ends an earlier stop
         [self enterStandbyStoppingProvider:NO notify:YES];
         return YES;
@@ -239,6 +240,7 @@ FMDBLogger *sqliteLogger;
         return NO;
     }
 
+    [MAURTrackingSchedule setArmed:YES];
     [MAURTrackingSchedule clearStopReason]; // a valid start ends an earlier stop
     [self scheduleTimerForDate:[MAURTrackingSchedule currentWindowEndAt:[NSDate date]]];
 
@@ -252,6 +254,9 @@ FMDBLogger *sqliteLogger;
 {
     DDLogInfo(@"%@ #stop", TAG);
 
+    // First and unconditional: a stop while not started in this process (e.g. after a
+    // relaunch) must still disarm, or the next location relaunch would resume tracking.
+    [MAURTrackingSchedule setArmed:NO];
     [self stopStandbyMonitoring];
     BOOL wasStandby = isStandby;
     isStandby = NO;
@@ -677,6 +682,21 @@ FMDBLogger *sqliteLogger;
     localNotification.fireDate = [NSDate date];
     localNotification.alertBody = message;
     [[UIApplication sharedApplication] scheduleLocalNotification:localNotification];
+}
+
+- (void) stopSystemLocationMonitoring
+{
+    [self runOnMainThread:^{
+        CLLocationManager *manager = [[CLLocationManager alloc] init];
+        [manager stopMonitoringSignificantLocationChanges];
+        [manager stopUpdatingLocation];
+        for (CLRegion *region in manager.monitoredRegions) {
+            // Only this plugin's region (DistanceFilter provider); other plugins' geofences stay.
+            if ([region.identifier isEqualToString:@"DistanceFilterProvider stationary region"]) {
+                [manager stopMonitoringForRegion:region];
+            }
+        }
+    }];
 }
 
 -(void) runOnMainThread:(dispatch_block_t)completionHandle {

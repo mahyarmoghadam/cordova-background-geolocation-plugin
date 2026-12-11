@@ -248,6 +248,18 @@ public class BackgroundGeolocationFacade {
         });
     }
 
+    /**
+     * stop(reason) from JS. Every stop disarms; "user" is persisted first, so even if the process
+     * dies right after, the next app start sees a manual stop (checkStatus) and does not resume.
+     * Other values are ignored.
+     */
+    public void stop(String reason) {
+        if (TrackingScheduleStore.STOP_REASON_USER.equals(reason)) {
+            TrackingScheduleStore.setStopReason(mContext, TrackingScheduleStore.STOP_REASON_USER);
+        }
+        stop();
+    }
+
     public void stop() {
         logger.debug("Stopping service");
         // In standby the service is not running, so the STOP intent below may never be delivered.

@@ -99,8 +99,8 @@ var BackgroundGeolocation = {
     return execWithPromise(null, null, 'start');
   },
 
-  stop: function () {
-    return execWithPromise(null, null, 'stop');
+  stop: function (reason) {
+    return execWithPromise(null, null, 'stop', reason ? [reason] : []);
   },
 
   snoozeReminder: function (success, failure) {

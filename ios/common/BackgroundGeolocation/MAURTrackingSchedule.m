@@ -8,17 +8,12 @@ static NSString * const kWindowsKey = @"MAURTrackingWindows";
 static NSString * const kOwnerKey = @"MAURTrackingWindowsOwner";
 static NSString * const kStopReasonKey = @"MAURTrackingStopReason";
 static NSString * const kStopOwnerKey = @"MAURTrackingStopOwner";
+static NSString * const kArmedKey = @"MAURTrackingArmed";
 
 @implementation MAURTrackingSchedule
 
 + (void) saveWindows:(NSArray<NSDictionary*>*)windows owner:(NSNumber*)owner
 {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if ([owner isKindOfClass:[NSNumber class]]) {
-        [defaults setObject:owner forKey:kOwnerKey];
-    } else {
-        [defaults removeObjectForKey:kOwnerKey];
-    }
     NSMutableArray *valid = [NSMutableArray array];
     for (NSDictionary *w in windows ?: @[]) {
         if (![w isKindOfClass:[NSDictionary class]]) continue;
@@ -33,7 +28,18 @@ static NSString * const kStopOwnerKey = @"MAURTrackingStopOwner";
         NSNumber *startB = (NSNumber *)((NSArray *)b)[0];
         return [startA compare:startB];
     }];
-    [[NSUserDefaults standardUserDefaults] setObject:valid forKey:kWindowsKey];
+    // Owner and windows together under the stop-reason lock: a concurrent setStopReason
+    // never pairs one user's windows with another user's owner.
+    @synchronized (self) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        if ([owner isKindOfClass:[NSNumber class]]) {
+            [defaults setObject:owner forKey:kOwnerKey];
+        } else {
+            [defaults removeObjectForKey:kOwnerKey];
+        }
+        [defaults setObject:valid forKey:kWindowsKey];
+        [defaults synchronize];
+    }
 }
 
 + (void) setStopReason:(NSString*)reason
@@ -83,6 +89,26 @@ static NSString * const kStopOwnerKey = @"MAURTrackingStopOwner";
             [self clearStopReason];
         }
     }
+}
+
++ (void) setArmed:(BOOL)armed
+{
+    @synchronized (self) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setBool:armed forKey:kArmedKey];
+        [defaults synchronize];
+    }
+}
+
++ (BOOL) isArmed
+{
+    id armed = [[NSUserDefaults standardUserDefaults] objectForKey:kArmedKey];
+    if (armed == nil) {
+        // Written by no start or stop yet (installs from before this key): armed unless a
+        // stop reason is stored, which keeps the previous relaunch behaviour otherwise.
+        return [self stopReason] == nil;
+    }
+    return [armed boolValue];
 }
 
 + (NSArray<NSArray<NSNumber*>*>*) windows

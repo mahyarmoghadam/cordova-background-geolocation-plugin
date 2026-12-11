@@ -12,16 +12,9 @@ package com.marianhello.bgloc;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
 import android.util.Log;
 
-import com.marianhello.bgloc.data.ConfigurationDAO;
-import com.marianhello.bgloc.data.DAOFactory;
 import com.marianhello.bgloc.schedule.ScheduleEvaluator;
-import com.marianhello.bgloc.schedule.TrackingScheduleStore;
-import com.marianhello.bgloc.service.LocationServiceImpl;
-
-import org.json.JSONException;
 
 /**
  * BootCompletedReceiver class
@@ -30,35 +23,11 @@ public class BootCompletedReceiver extends BroadcastReceiver {
     private static final String TAG = BootCompletedReceiver.class.getName();
 
     @Override
-     public void onReceive(Context context, Intent intent) {
+    public void onReceive(Context context, Intent intent) {
         Log.d(TAG, "Received boot completed");
-        // Resume schedule-armed tracking (independent of startOnBoot, which the app does not use).
+        // A boot is never an explicit start: it only resumes tracking that is still armed (its
+        // window now, or the alarm for the next one). startOnBoot therefore cannot start tracking
+        // after a stop, logout or session stop; only the app's own start() arms it again.
         ScheduleEvaluator.evaluate(context, false);
-
-        ConfigurationDAO dao = DAOFactory.createConfigurationDAO(context);
-        Config config = null;
-
-        try {
-            config = dao.retrieveConfiguration();
-        } catch (JSONException e) {
-            //noop
-        }
-
-        if (config == null) { return; }
-
-        Log.d(TAG, "Boot completed " + config.toString());
-
-        if (config.getStartOnBoot() && !TrackingScheduleStore.isArmed(context)) {
-            Log.i(TAG, "Starting service after boot");
-            Intent locationServiceIntent = new Intent(context, LocationServiceImpl.class);
-            locationServiceIntent.addFlags(Intent.FLAG_FROM_BACKGROUND);
-            locationServiceIntent.putExtra("config", config);
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(locationServiceIntent);
-            } else {
-                context.startService(locationServiceIntent);
-            }
-        }
-     }
+    }
 }

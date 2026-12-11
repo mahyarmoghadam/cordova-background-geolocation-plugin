@@ -122,8 +122,14 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
 - (void) stop:(CDVInvokedUrlCommand*)command
 {
     NSLog(@"%@ #%@", TAG, @"stop");
+    id reason = [command.arguments count] > 0 ? [command.arguments objectAtIndex:0] : nil;
+    BOOL byUser = [reason isKindOfClass:[NSString class]] && [reason isEqualToString:@"user"];
     [self.commandDelegate runInBackground:^{
         NSError *error = nil;
+        if (byUser) {
+            // Before the stop: the app reads it on the next start (checkStatus).
+            [MAURTrackingSchedule setStopReason:@"user"];
+        }
 
         [facade stop:&error];
         if (error == nil) {
@@ -719,7 +725,12 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
 
     if ([dict objectForKey:UIApplicationLaunchOptionsLocationKey]) {
         NSLog(@"%@ %@", TAG, @"started by system on location event.");
-        if (![config stopOnTerminate]) {
+        if (![config stopOnTerminate] && ![MAURTrackingSchedule isArmed]) {
+            // Stopped (Stop, logout, session stop) before the app was terminated: stay stopped,
+            // keep the stop reason, and drop the monitoring that relaunched the app.
+            NSLog(@"%@ %@", TAG, @"disarmed: not resuming after the system relaunch.");
+            [facade stopSystemLocationMonitoring];
+        } else if (![config stopOnTerminate]) {
             MAURSQLiteConfigurationDAO *configDAO = [MAURSQLiteConfigurationDAO sharedInstance];
             [configDAO persistConfiguration:config];
             [facade start:nil];

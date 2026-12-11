@@ -13,12 +13,14 @@ import com.marianhello.bgloc.data.LocationDAO;
 import com.marianhello.bgloc.reminder.ReminderHelper;
 import com.marianhello.bgloc.reminder.ReminderReceiver;
 import com.marianhello.bgloc.schedule.ScheduleAlarm;
+import com.marianhello.bgloc.schedule.ScheduleEvaluator;
 import com.marianhello.bgloc.schedule.TrackingScheduleStore;
 import com.marianhello.bgloc.service.CommandId;
 import com.marianhello.bgloc.service.LocationServiceImpl;
 import com.marianhello.bgloc.service.LocationServiceIntentBuilder;
 import com.marianhello.bgloc.sync.NotificationHelper;
 
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.InOrder;
@@ -29,6 +31,7 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.shadow.api.Shadow;
 import org.robolectric.shadows.ShadowAlarmManager;
 import org.robolectric.shadows.ShadowPendingIntent;
+import org.robolectric.shadows.ShadowService;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -46,6 +49,14 @@ import static org.junit.Assert.assertTrue;
 // sdk 28: Robolectric skips sdk 29+ on Java 8, the JDK this legacy Gradle runs on.
 @org.robolectric.annotation.Config(sdk = 28, manifest = org.robolectric.annotation.Config.NONE)
 public class TrackingStopTest {
+
+    @Before
+    public void resetRunningFlag() throws Exception {
+        // Static and shared by every service instance: without the reset, test order decides.
+        Field running = LocationServiceImpl.class.getDeclaredField("sIsRunning");
+        running.setAccessible(true);
+        running.set(null, false);
+    }
 
     @Test
     public void stopAndDiscardDropsQueuedLocationsThenDisarmsAndCancelsTheAlarm() throws Exception {
@@ -182,34 +193,121 @@ public class TrackingStopTest {
         assertTrue(TrackingScheduleStore.isArmed(service));
     }
 
+    // Regression: the app process was killed right after a Stop, Android restarted the sticky
+    // service with a null intent, and start() re-armed tracking and cleared the stop reason.
     @Test
-    public void aScheduleAlarmStartClearsTheStopReason() throws Exception {
+    public void aSystemRestartWhileDisarmedStaysStoppedAndKeepsTheReason() throws Exception {
+        LocationServiceImpl service = disarmedAfter(TrackingScheduleStore.STOP_REASON_USER);
+
+        runCommand(service, null);
+
+        assertStayedStopped(service, TrackingScheduleStore.STOP_REASON_USER);
+        assertForegroundObligationAnswered(service);
+    }
+
+    @Test
+    public void anIntentWithoutACommandWhileDisarmedStaysStopped() throws Exception {
+        LocationServiceImpl service = disarmedAfter(TrackingScheduleStore.STOP_REASON_USER);
+
+        runCommand(service, new Intent(RuntimeEnvironment.application, LocationServiceImpl.class));
+
+        assertStayedStopped(service, TrackingScheduleStore.STOP_REASON_USER);
+        assertForegroundObligationAnswered(service);
+    }
+
+    @Test
+    public void aWindowStartWhileDisarmedStaysStoppedAndKeepsTheReason() throws Exception {
+        LocationServiceImpl service = disarmedAfter(TrackingScheduleStore.STOP_REASON_AUTH);
+
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.START_FOREGROUND_SERVICE, ScheduleEvaluator.START_ORIGIN_SCHEDULE)
+                .build());
+
+        assertStayedStopped(service, TrackingScheduleStore.STOP_REASON_AUTH);
+        assertForegroundObligationAnswered(service);
+    }
+
+    // Logout and a plain stop() store no reason; a boot (startOnBoot or not) must still not start.
+    @Test
+    public void aBootAfterAPlainStopStartsNothing() throws Exception {
+        LocationServiceImpl service = disarmedAfter(TrackingScheduleStore.STOP_REASON_USER);
+        TrackingScheduleStore.clearStopReason(service);
+        long now = System.currentTimeMillis();
+        TrackingScheduleStore.save(service,
+                "[{\"start\":" + (now - 60_000L) + ",\"end\":" + (now + 3_600_000L) + "}]", 7L);
+        Config bootConfig = Config.getDefault();
+        bootConfig.setStartOnBoot(true);
+        com.marianhello.bgloc.data.DAOFactory.createConfigurationDAO(service).persistConfiguration(bootConfig);
+        org.robolectric.shadows.ShadowApplication app = Shadow.extract(RuntimeEnvironment.application);
+        while (app.getNextStartedService() != null) { } // drop intents of earlier tests
+
+        new com.marianhello.bgloc.BootCompletedReceiver().onReceive(service,
+                new Intent(Intent.ACTION_BOOT_COMPLETED));
+
+        assertNull("no service start", app.getNextStartedService());
+        AlarmManager am = (AlarmManager) service.getSystemService(Context.ALARM_SERVICE);
+        assertNull("no window alarm", ((ShadowAlarmManager) Shadow.extract(am)).getNextScheduledAlarm());
+        assertFalse(TrackingScheduleStore.isArmed(service));
+    }
+
+    @Test
+    public void aBootWhileArmedInsideAWindowResumesAsAWindowStart() throws Exception {
         LocationServiceImpl service = startableService();
-        TrackingScheduleStore.setStopReason(service, TrackingScheduleStore.STOP_REASON_AUTH);
-        HandlerThread thread = new HandlerThread("TrackingStopTest.Handler");
-        thread.start();
-        try {
-            setField(service, "mServiceHandler", new Handler(thread.getLooper()));
-            Intent intent = new LocationServiceIntentBuilder(RuntimeEnvironment.application)
-                    .setCommand(CommandId.START_FOREGROUND_SERVICE,
-                            com.marianhello.bgloc.schedule.ScheduleEvaluator.START_ORIGIN_SCHEDULE)
-                    .build();
+        TrackingScheduleStore.setArmed(service, true);
+        long now = System.currentTimeMillis();
+        TrackingScheduleStore.save(service,
+                "[{\"start\":" + (now - 60_000L) + ",\"end\":" + (now + 3_600_000L) + "}]", 7L);
+        org.robolectric.shadows.ShadowApplication app = Shadow.extract(RuntimeEnvironment.application);
+        while (app.getNextStartedService() != null) { }
 
-            service.onStartCommand(intent, 0, 1);
-            Handler handler = new Handler(thread.getLooper());
-            final CountDownLatch done = new CountDownLatch(1);
-            handler.post(new Runnable() {
-                @Override
-                public void run() {
-                    done.countDown();
-                }
-            });
-            assertTrue(done.await(5, TimeUnit.SECONDS));
+        new com.marianhello.bgloc.BootCompletedReceiver().onReceive(service,
+                new Intent(Intent.ACTION_BOOT_COMPLETED));
 
-            assertNull(TrackingScheduleStore.getStopReason(service));
-        } finally {
-            thread.quit();
-        }
+        Intent started = app.getNextStartedService();
+        assertNotNull(started);
+        LocationServiceIntentBuilder.Command command = LocationServiceIntentBuilder.getCommand(started);
+        assertEquals(CommandId.START_FOREGROUND_SERVICE, command.getId());
+        assertEquals(ScheduleEvaluator.START_ORIGIN_SCHEDULE, command.getArgument());
+    }
+
+    @Test
+    public void aScheduleEvaluationWhileDisarmedNeitherStartsNorSchedulesAnAlarm() throws Exception {
+        LocationServiceImpl service = disarmedAfter(TrackingScheduleStore.STOP_REASON_USER);
+        long now = System.currentTimeMillis();
+        TrackingScheduleStore.save(service,
+                "[{\"start\":" + (now - 60_000L) + ",\"end\":" + (now + 3_600_000L) + "}]", 7L);
+
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.EVALUATE_SCHEDULE)
+                .build());
+
+        assertStayedStopped(service, TrackingScheduleStore.STOP_REASON_USER);
+        AlarmManager am = (AlarmManager) service.getSystemService(Context.ALARM_SERVICE);
+        assertNull(((ShadowAlarmManager) Shadow.extract(am)).getNextScheduledAlarm());
+    }
+
+    @Test
+    public void aSystemRestartWhileArmedResumesTheSchedule() throws Exception {
+        LocationServiceImpl service = startableService();
+        TrackingScheduleStore.clearStopReason(service);
+        TrackingScheduleStore.setArmed(service, true);
+
+        runCommand(service, null); // no window now: armed standby
+
+        assertTrue(TrackingScheduleStore.isArmed(service));
+        assertNull(TrackingScheduleStore.getStopReason(service));
+    }
+
+    @Test
+    public void anExplicitStartCommandAfterAUserStopArmsAndClearsTheReason() throws Exception {
+        LocationServiceImpl service = disarmedAfter(TrackingScheduleStore.STOP_REASON_USER);
+
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.START)
+                .build());
+
+        assertTrue(TrackingScheduleStore.isArmed(service));
+        assertNull(TrackingScheduleStore.getStopReason(service));
     }
 
     @Test
@@ -223,6 +321,52 @@ public class TrackingStopTest {
         assertTrue(TrackingScheduleStore.clearStopReasonIfOwner(context, 2L));
         assertNull(TrackingScheduleStore.getStopReason(context));
         assertNull(TrackingScheduleStore.getStopOwner(context));
+    }
+
+    /** A stopped service: disarmed with the given stop reason, permissions granted. */
+    private static LocationServiceImpl disarmedAfter(String reason) throws Exception {
+        LocationServiceImpl service = startableService();
+        TrackingScheduleStore.setStopReason(service, reason);
+        TrackingScheduleStore.setArmed(service, false);
+        return service;
+    }
+
+    /** Delivers the intent like Android does and waits until the service handler ran it. */
+    private static void runCommand(LocationServiceImpl service, Intent intent) throws Exception {
+        HandlerThread thread = new HandlerThread("TrackingStopTest.Handler");
+        thread.start();
+        try {
+            Handler handler = new Handler(thread.getLooper());
+            setField(service, "mServiceHandler", handler);
+            service.onStartCommand(intent, 0, 1);
+            final CountDownLatch done = new CountDownLatch(1);
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    done.countDown();
+                }
+            });
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+        } finally {
+            thread.quit();
+        }
+    }
+
+    private static void assertStayedStopped(LocationServiceImpl service, String reason) {
+        assertFalse("must stay disarmed", TrackingScheduleStore.isArmed(service));
+        assertEquals("the stop reason must survive", reason, TrackingScheduleStore.getStopReason(service));
+        assertFalse("no tracking", LocationServiceImpl.isRunning());
+        ShadowService shadow = Shadow.extract(service);
+        assertTrue("the service stops itself", shadow.isStoppedBySelf());
+    }
+
+    /** Started with startForegroundService(): startForeground() ran, then the notification went. */
+    private static void assertForegroundObligationAnswered(LocationServiceImpl service) {
+        ShadowService shadow = Shadow.extract(service);
+        // 1 = LocationServiceImpl.NOTIFICATION_ID (private)
+        assertEquals("startForeground() answered", 1, shadow.getLastForegroundNotificationId());
+        assertTrue("and was removed at once", shadow.isForegroundStopped());
+        assertTrue(shadow.getNotificationShouldRemoved());
     }
 
     private static LocationServiceImpl stoppableService() throws Exception {
