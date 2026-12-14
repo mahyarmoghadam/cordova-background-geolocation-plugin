@@ -202,8 +202,7 @@ FMDBLogger *sqliteLogger;
 
     if (![MAURTrackingSchedule isAllowedAt:[NSDate date]]) {
         isStarted = YES; // armed; real tracking starts at the next window
-        [MAURTrackingSchedule setArmed:YES];
-        [MAURTrackingSchedule clearStopReason]; // a valid start ends an earlier stop
+        [MAURTrackingSchedule armClearingStopReason]; // a valid start ends an earlier stop
         [self enterStandbyStoppingProvider:NO notify:YES];
         return YES;
     }
@@ -240,8 +239,7 @@ FMDBLogger *sqliteLogger;
         return NO;
     }
 
-    [MAURTrackingSchedule setArmed:YES];
-    [MAURTrackingSchedule clearStopReason]; // a valid start ends an earlier stop
+    [MAURTrackingSchedule armClearingStopReason]; // a valid start ends an earlier stop
     [self scheduleTimerForDate:[MAURTrackingSchedule currentWindowEndAt:[NSDate date]]];
 
     return isStarted;
@@ -877,7 +875,7 @@ FMDBLogger *sqliteLogger;
  */
 - (void) stopAndDiscardLocationsWithReason:(NSString*)reason
 {
-    [MAURTrackingSchedule setStopReason:reason];
+    [MAURTrackingSchedule disarmWithStopReason:reason];
     [self stop:nil];
     [[MAURSQLiteLocationDAO sharedInstance] deleteAllLocations:nil];
 }

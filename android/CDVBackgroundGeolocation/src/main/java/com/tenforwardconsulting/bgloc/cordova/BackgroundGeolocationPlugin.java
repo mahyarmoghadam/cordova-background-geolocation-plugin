@@ -187,19 +187,23 @@ public class BackgroundGeolocationPlugin extends CordovaPlugin implements Plugin
             return true;
         }
         else if (ACTION_START.equals(action)) {
+            // Read here, in JS call order (the work below runs on a thread pool, unordered).
+            final long stopGeneration = TrackingScheduleStore.stopGeneration();
             runOnWebViewThread(new Runnable() {
                 public void run() {
-                    facade.start();
+                    facade.start(stopGeneration);
                     callbackContext.success();
                 }
             });
 
             return true;
         } else if (ACTION_STOP.equals(action)) {
+            // Here, in JS call order: every start() called before this stop is stale from now on.
+            TrackingScheduleStore.newStopGeneration();
             final String reason = data != null && data.length() > 0 ? data.optString(0, null) : null;
             runOnWebViewThread(new Runnable() {
                 public void run() {
-                    facade.stop(reason);
+                    facade.stopCounted(reason);
                     callbackContext.success();
                 }
             });

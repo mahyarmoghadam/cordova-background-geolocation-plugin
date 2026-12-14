@@ -342,6 +342,7 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                 );
 
                 if (hasCommand) {
+                    mCommandStartId = startId;
                     LocationServiceIntentBuilder.Command cmd = getCommand(intent);
                     processCommand(cmd.getId(), cmd.getArgument());
                 } else {
@@ -365,21 +366,49 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         // currently we do not process any message
     }
 
+    /** No stop generation: a start from elsewhere, or from an older caller. Never stale. */
+    private static final long NO_STOP_GENERATION = -1;
+    private long mStartStopGeneration = NO_STOP_GENERATION;
+    /** startId of the command being processed. */
+    private int mCommandStartId;
+
+    private static long stopGenerationOf(Object arg) {
+        if (arg instanceof String) {
+            try {
+                return Long.parseLong((String) arg);
+            } catch (NumberFormatException ignored) {
+                // not a generation
+            }
+        }
+        return NO_STOP_GENERATION;
+    }
+
     private void processCommand(int command, Object arg) {
         try {
             switch (command) {
                 case CommandId.START:
                     mScheduleStart = false;
+                    mStartStopGeneration = stopGenerationOf(arg);
                     start();
                     break;
                 case CommandId.START_FOREGROUND_SERVICE:
                     mForegroundStartPending = true;
                     // A window start is a system start; no origin is the app's own start.
                     mScheduleStart = ScheduleEvaluator.START_ORIGIN_SCHEDULE.equals(arg);
+                    mStartStopGeneration = mScheduleStart ? NO_STOP_GENERATION : stopGenerationOf(arg);
                     startForegroundService();
                     break;
                 case CommandId.STOP:
+                    boolean wasRunning = sIsRunning;
                     stop();
+                    if (!wasRunning) {
+                        // Nothing ran, e.g. STOP redelivered after the process died: Android
+                        // restarted the service with the old foreground notification. End both,
+                        // unless a newer command (a start) is already queued.
+                        stopForeground(true);
+                        mIsInForeground = false;
+                        stopSelf(mCommandStartId);
+                    }
                     break;
                 case CommandId.STOP_AND_DISCARD_LOCATIONS:
                     stopAndDiscardLocations(arg instanceof String
@@ -425,6 +454,14 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
             return;
         }
 
+        if (!mScheduleStart && mStartStopGeneration != NO_STOP_GENERATION
+                && mStartStopGeneration < TrackingScheduleStore.stopGeneration()) {
+            // The app asked to start, then to stop, and the start arrived late: the stop wins.
+            // Arming here would clear a stop('user') reason and resume without asking.
+            ignoreStaleStart();
+            return;
+        }
+
         if (!hasRequiredLocationPermissions()) {
             handlePermissionDenied("Location permission missing. Service start aborted.");
             return;
@@ -439,8 +476,7 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         if (!mScheduleStart) {
             // Only an explicit app start arms tracking and ends an earlier stop. A system start
             // got here armed, so there is no stop reason to clear.
-            TrackingScheduleStore.setArmed(this, true);
-            TrackingScheduleStore.clearStopReason(this);
+            TrackingScheduleStore.armClearingStopReason(this);
         }
         TrackingSchedule schedule = TrackingScheduleStore.load(this);
         long now = System.currentTimeMillis();
@@ -641,6 +677,18 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
      * A launch while disarmed: no location updates, no alarm, no stop-reason change.
      * Must run on the service handler thread.
      */
+    /**
+     * Like stayStopped(), but stopSelf(startId): a newer start already queued (start, stop,
+     * start) keeps the service.
+     */
+    private synchronized void ignoreStaleStart() {
+        logger.info("App start requested before a later stop: staying stopped");
+        answerPendingForegroundStart();
+        stopForeground(true);
+        mIsInForeground = false;
+        stopSelf(mCommandStartId);
+    }
+
     private synchronized void stayStopped(String why) {
         logger.info("{}: staying stopped", why);
         answerPendingForegroundStart();
@@ -1068,7 +1116,10 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
      * app (checkStatus); JS gets the usual stop event.
      */
     public synchronized void stopAndDiscardLocations(String reason) {
-        TrackingScheduleStore.setStopReason(this, reason);
+        // Like a JS stop: an app start requested before it is stale, and the disarm and the
+        // reason are one write.
+        TrackingScheduleStore.newStopGeneration();
+        TrackingScheduleStore.disarmWithStopReason(this, reason);
         mPostLocationTask.clearQueue();
         mLocationDAO.deleteAllLocations();
         stop();

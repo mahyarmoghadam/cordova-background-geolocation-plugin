@@ -33,6 +33,9 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
     MAURConfig *config;
     MAURBackgroundGeolocationFacade* facade;
     MAURReminderHelper *reminderHelper;
+    // start/stop in the order JS called them: runInBackground is a concurrent queue, so a
+    // stop('user') could otherwise finish before an earlier start and be undone by it.
+    dispatch_queue_t startStopQueue;
 
     BOOL pendingReminderNotificationTap;
     NSDictionary *pendingReminderNotificationTapPayload;
@@ -46,6 +49,7 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
 
     facade = [[MAURBackgroundGeolocationFacade alloc] init];
     facade.delegate = self;
+    startStopQueue = dispatch_queue_create("CDVBackgroundGeolocation.startStop", DISPATCH_QUEUE_SERIAL);
     reminderHelper = [MAURReminderHelper sharedInstance];
     [self ensureNotificationDelegateIfNeeded];
 
@@ -89,7 +93,7 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
 - (void) start:(CDVInvokedUrlCommand*)command
 {
     NSLog(@"%@ #%@", TAG, @"start");
-    [self.commandDelegate runInBackground:^{
+    dispatch_async(startStopQueue, ^{
         NSError *error = nil;
         MAURConfig *startConfig = [self currentConfigInstance];
         if (startConfig == nil) {
@@ -113,7 +117,7 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
             result = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsDictionary:[self errorToDictionary:error]];
         }
         [self.commandDelegate sendPluginResult:result callbackId:command.callbackId];
-    }];
+    });
 }
 
 /**
@@ -124,11 +128,11 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
     NSLog(@"%@ #%@", TAG, @"stop");
     id reason = [command.arguments count] > 0 ? [command.arguments objectAtIndex:0] : nil;
     BOOL byUser = [reason isKindOfClass:[NSString class]] && [reason isEqualToString:@"user"];
-    [self.commandDelegate runInBackground:^{
+    dispatch_async(startStopQueue, ^{
         NSError *error = nil;
         if (byUser) {
-            // Before the stop: the app reads it on the next start (checkStatus).
-            [MAURTrackingSchedule setStopReason:@"user"];
+            // Before the stop, with the disarm: the app reads it on the next start (checkStatus).
+            [MAURTrackingSchedule disarmWithStopReason:@"user"];
         }
 
         [facade stop:&error];
@@ -145,7 +149,7 @@ static NSString * const TAG = @"CDVBackgroundGeolocation";
             result = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsDictionary:[self errorToDictionary:error]];
         }
         [self.commandDelegate sendPluginResult:result callbackId:command.callbackId];
-    }];
+    });
 }
 
 /**
@@ -776,9 +780,24 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         }
 
         if ([reminderHelper isStopActionIdentifier:actionIdentifier]) {
-            [facade stopAndDiscardLocationsWithReason:@"user"];
-            [reminderHelper cancelReminder];
-            [self sendEvent:@"stop"];
+            // On the start/stop queue, so a start queued before the tap cannot finish after
+            // this stop and resume tracking. The background task keeps the app awake until then.
+            UIApplication *app = [UIApplication sharedApplication];
+            __block UIBackgroundTaskIdentifier stopTask = [app beginBackgroundTaskWithExpirationHandler:^{
+                [app endBackgroundTask:stopTask];
+                stopTask = UIBackgroundTaskInvalid;
+            }];
+            dispatch_async(startStopQueue, ^{
+                [facade stopAndDiscardLocationsWithReason:@"user"];
+                [reminderHelper cancelReminder];
+                [self sendEvent:@"stop"];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (stopTask != UIBackgroundTaskInvalid) {
+                        [app endBackgroundTask:stopTask];
+                        stopTask = UIBackgroundTaskInvalid;
+                    }
+                });
+            });
         } else if (@available(iOS 10.0, *)) {
             if ([actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
                 NSDictionary *payload = @{

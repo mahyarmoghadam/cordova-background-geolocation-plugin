@@ -75,9 +75,21 @@ public class LocationServiceProxy implements LocationService, LocationServiceInf
         executeIntentCommand(intent);
     }
 
+    /** App start: the service ignores it if a stop was requested after stopGeneration was read. */
+    public void start(long stopGeneration) {
+        executeIntentCommand(mIntentBuilder.setCommand(CommandId.START, String.valueOf(stopGeneration)).build());
+    }
+
+    public void startForegroundService(long stopGeneration) {
+        postForegroundStart(mIntentBuilder.setCommand(CommandId.START_FOREGROUND_SERVICE, String.valueOf(stopGeneration)).build());
+    }
+
     @Override
     public void startForegroundService() {
-        final Intent intent = mIntentBuilder.setCommand(CommandId.START_FOREGROUND_SERVICE).build();
+        postForegroundStart(mIntentBuilder.setCommand(CommandId.START_FOREGROUND_SERVICE).build());
+    }
+
+    private void postForegroundStart(final Intent intent) {
         postServiceCommand(new Runnable() {
             @Override
             public void run() {

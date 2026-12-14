@@ -310,6 +310,142 @@ public class TrackingStopTest {
         assertNull(TrackingScheduleStore.getStopReason(service));
     }
 
+    // Race: the app calls start(), then stop('user'), and the start reaches the service last
+    // (permission check or command queue). Seen on the emulator before the stop generation.
+
+    @Test
+    public void aStartRequestedBeforeAUserStopIsIgnoredAndKeepsTheReason() throws Exception {
+        LocationServiceImpl service = startableService();
+        long startRequestedAt = TrackingScheduleStore.stopGeneration(); // 1. start(), delayed
+        userStop(service);                                              // 2. stop('user')
+
+        runCommand(service, appStart(CommandId.START, startRequestedAt)); // 3. the late start
+        ShadowService shadow = Shadow.extract(service);
+        assertEquals("stops itself, only if nothing newer came", 1, shadow.getStopSelfId());
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.STOP).build());                    // 4. the stop arrives
+
+        // 5. the next app start reads this: disarmed with reason 'user', so it asks first.
+        assertFalse(TrackingScheduleStore.isArmed(service));
+        assertEquals(TrackingScheduleStore.STOP_REASON_USER, TrackingScheduleStore.getStopReason(service));
+        assertFalse(LocationServiceImpl.isRunning());
+    }
+
+    @Test
+    public void aLateForegroundStartAfterAUserStopStaysStoppedAndAnswersTheForegroundObligation() throws Exception {
+        LocationServiceImpl service = startableService();
+        long startRequestedAt = TrackingScheduleStore.stopGeneration();
+        userStop(service);
+
+        runCommand(service, appStart(CommandId.START_FOREGROUND_SERVICE, startRequestedAt));
+
+        assertFalse(TrackingScheduleStore.isArmed(service));
+        assertEquals(TrackingScheduleStore.STOP_REASON_USER, TrackingScheduleStore.getStopReason(service));
+        assertFalse(LocationServiceImpl.isRunning());
+        assertForegroundObligationAnswered(service);
+    }
+
+    @Test
+    public void aStartRequestedAfterAUserStopArmsAndClearsTheReason() throws Exception {
+        LocationServiceImpl service = startableService();
+        userStop(service);
+        long startRequestedAt = TrackingScheduleStore.stopGeneration(); // the later request wins
+
+        runCommand(service, appStart(CommandId.START, startRequestedAt));
+
+        assertTrue(TrackingScheduleStore.isArmed(service));
+        assertNull(TrackingScheduleStore.getStopReason(service));
+    }
+
+    @Test
+    public void aUserStopAfterAProcessedStartDisarmsAndKeepsTheReason() throws Exception {
+        LocationServiceImpl service = startableService();
+        runCommand(service, appStart(CommandId.START, TrackingScheduleStore.stopGeneration()));
+        assertTrue(TrackingScheduleStore.isArmed(service));
+
+        userStop(service);
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.STOP).build());
+
+        assertFalse(TrackingScheduleStore.isArmed(service));
+        assertEquals(TrackingScheduleStore.STOP_REASON_USER, TrackingScheduleStore.getStopReason(service));
+    }
+
+    @Test
+    public void startStopStartQueuedTogetherEndsArmedAndKeepsTheService() throws Exception {
+        LocationServiceImpl service = startableService();
+        long firstStart = TrackingScheduleStore.stopGeneration();
+        userStop(service);
+        long secondStart = TrackingScheduleStore.stopGeneration();
+
+        runCommands(service,
+                appStart(CommandId.START, firstStart),
+                new LocationServiceIntentBuilder(RuntimeEnvironment.application).setCommand(CommandId.STOP).build(),
+                appStart(CommandId.START, secondStart));
+
+        ShadowService shadow = Shadow.extract(service);
+        assertTrue("only stopSelf(id) with an id before start 3, which Android then ignores",
+                shadow.getStopSelfId() > 0 && shadow.getStopSelfId() < 3);
+        assertTrue(TrackingScheduleStore.isArmed(service));
+        assertNull(TrackingScheduleStore.getStopReason(service));
+    }
+
+    @Test
+    public void aStartRequestedBeforeANotificationStopIsIgnoredAndKeepsTheReason() throws Exception {
+        LocationServiceImpl service = startableService();
+        TrackingScheduleStore.setArmed(service, true);
+        long startRequestedAt = TrackingScheduleStore.stopGeneration(); // app start(), delayed
+
+        service.stopAndDiscardLocations(TrackingScheduleStore.STOP_REASON_USER); // notification Stop
+        runCommand(service, appStart(CommandId.START, startRequestedAt));
+
+        assertFalse(TrackingScheduleStore.isArmed(service));
+        assertEquals(TrackingScheduleStore.STOP_REASON_USER, TrackingScheduleStore.getStopReason(service));
+        assertFalse(LocationServiceImpl.isRunning());
+    }
+
+    @Test
+    public void aNotificationStopDisarmsAndStoresTheReasonInOneWriteThatSurvivesAKill() throws Exception {
+        LocationServiceImpl service = stoppableService();
+        TrackingScheduleStore.save(service, "[]", 7L);
+        TrackingScheduleStore.clearStopReason(service);
+        TrackingScheduleStore.setArmed(service, true);
+        PersistedStopStates states = PersistedStopStates.record(service);
+
+        service.stopAndDiscardLocations(TrackingScheduleStore.STOP_REASON_USER);
+
+        states.assertEveryWriteLeft(PersistedStopStates.state(false, TrackingScheduleStore.STOP_REASON_USER));
+    }
+
+    @Test
+    public void anAppStartArmsAndClearsTheReasonInOneWriteThatSurvivesAKill() throws Exception {
+        LocationServiceImpl service = startableService();
+        userStop(service);
+        PersistedStopStates states = PersistedStopStates.record(service);
+
+        service.start(); // outside every window: armed standby
+
+        states.assertEveryWriteLeft(PersistedStopStates.state(true, null));
+    }
+
+    @Test
+    public void aStopForAServiceThatIsNotRunningEndsItAndRemovesTheNotification() throws Exception {
+        // Seen on the emulator: the process died after STOP was sent; Android restarted the
+        // service, redelivered STOP and kept the old foreground notification on the record.
+        LocationServiceImpl service = stoppableService();
+        TrackingScheduleStore.setStopReason(service, TrackingScheduleStore.STOP_REASON_USER);
+        TrackingScheduleStore.setArmed(service, false);
+
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.STOP).build());
+
+        ShadowService shadow = Shadow.extract(service);
+        assertTrue("the notification goes", shadow.isForegroundStopped());
+        assertEquals("the service ends, unless a newer command came", 1, shadow.getStopSelfId());
+        assertFalse(TrackingScheduleStore.isArmed(service));
+        assertEquals(TrackingScheduleStore.STOP_REASON_USER, TrackingScheduleStore.getStopReason(service));
+    }
+
     @Test
     public void clearIfOwnerOnlyClearsTheGivenOwnersReason() {
         Context context = RuntimeEnvironment.application;
@@ -321,6 +457,51 @@ public class TrackingStopTest {
         assertTrue(TrackingScheduleStore.clearStopReasonIfOwner(context, 2L));
         assertNull(TrackingScheduleStore.getStopReason(context));
         assertNull(TrackingScheduleStore.getStopOwner(context));
+    }
+
+    /** What BackgroundGeolocationFacade.stop("user") persists before it sends STOP. */
+    /** What the Cordova plugin does for stop('user') before the STOP intent reaches the service. */
+    private static void userStop(Context context) {
+        TrackingScheduleStore.newStopGeneration();
+        TrackingScheduleStore.disarmWithStopReason(context, TrackingScheduleStore.STOP_REASON_USER);
+    }
+
+    /** What LocationServiceProxy.start(stopGeneration) sends for the app's own start. */
+    private static Intent appStart(int command, long stopGeneration) {
+        return new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(command, String.valueOf(stopGeneration))
+                .build();
+    }
+
+    /** Delivers all intents before the handler runs any, like a busy service; startIds 1..n. */
+    private static void runCommands(LocationServiceImpl service, Intent... intents) throws Exception {
+        HandlerThread thread = new HandlerThread("TrackingStopTest.Queue");
+        thread.start();
+        try {
+            Handler handler = new Handler(thread.getLooper());
+            final CountDownLatch gate = new CountDownLatch(1);
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    try { gate.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { throw new AssertionError(e); }
+                }
+            });
+            setField(service, "mServiceHandler", handler);
+            for (int i = 0; i < intents.length; i++) {
+                service.onStartCommand(intents[i], 0, i + 1);
+            }
+            gate.countDown();
+            final CountDownLatch done = new CountDownLatch(1);
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    done.countDown();
+                }
+            });
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+        } finally {
+            thread.quit();
+        }
     }
 
     /** A stopped service: disarmed with the given stop reason, permissions granted. */

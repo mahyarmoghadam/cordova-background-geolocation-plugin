@@ -215,6 +215,15 @@ public class BackgroundGeolocationFacade {
     }
 
     public void start() {
+        start(TrackingScheduleStore.stopGeneration());
+    }
+
+    /**
+     * @param stopGeneration TrackingScheduleStore.stopGeneration() when the start was requested:
+     *        a stop requested after that wins, even if this start reaches the service later
+     *        (permission check, command queue).
+     */
+    public void start(final long stopGeneration) {
         logger.debug("Starting service");
 
         final PermissionManager permissionManager = PermissionManager.getInstance(getContext());
@@ -235,7 +244,7 @@ public class BackgroundGeolocationFacade {
                 // watch location mode changes
                 registerLocationModeChangeReceiver();
                 registerServiceBroadcast();
-                startBackgroundService();
+                startBackgroundService(stopGeneration);
             }
 
             @Override
@@ -248,22 +257,32 @@ public class BackgroundGeolocationFacade {
         });
     }
 
-    /**
-     * stop(reason) from JS. Every stop disarms; "user" is persisted first, so even if the process
-     * dies right after, the next app start sees a manual stop (checkStatus) and does not resume.
-     * Other values are ignored.
-     */
-    public void stop(String reason) {
-        if (TrackingScheduleStore.STOP_REASON_USER.equals(reason)) {
-            TrackingScheduleStore.setStopReason(mContext, TrackingScheduleStore.STOP_REASON_USER);
-        }
-        stop();
+    public void stop() {
+        stop(null);
     }
 
-    public void stop() {
+    /** stop(reason) for a caller without a call order of its own: the stop counts from now. */
+    public void stop(String reason) {
+        TrackingScheduleStore.newStopGeneration();
+        stopCounted(reason);
+    }
+
+    /**
+     * Stop after the caller called TrackingScheduleStore.newStopGeneration() where the stop was
+     * requested (the Cordova plugin does it in JS call order): starts requested before it are
+     * stale, later ones are not. Every stop disarms before the service is told to stop; "user"
+     * is stored in the same write, so whenever the process dies, the next app start sees a manual
+     * stop (checkStatus) and does not resume. Other reasons are ignored.
+     */
+    public void stopCounted(String reason) {
         logger.debug("Stopping service");
-        // In standby the service is not running, so the STOP intent below may never be delivered.
-        TrackingScheduleStore.setArmed(mContext, false);
+        // Here, not only in the service: in standby it is not running, so the STOP intent below
+        // may never be delivered.
+        if (TrackingScheduleStore.STOP_REASON_USER.equals(reason)) {
+            TrackingScheduleStore.disarmWithStopReason(mContext, TrackingScheduleStore.STOP_REASON_USER);
+        } else {
+            TrackingScheduleStore.setArmed(mContext, false);
+        }
         ScheduleAlarm.cancel(mContext);
         unregisterLocationModeChangeReceiver();
         // Note: we cannot unregistered service broadcast here
@@ -467,12 +486,13 @@ public class BackgroundGeolocationFacade {
         mService.registerHeadlessTask(taskRunnerClass);
     }
 
-    private void startBackgroundService() {
+    private void startBackgroundService(long stopGeneration) {
         logger.info("Attempt to start bg service");
+        LocationServiceProxy service = (LocationServiceProxy) mService;
         if (mIsPaused) {
-            mService.startForegroundService();
+            service.startForegroundService(stopGeneration);
         } else {
-            mService.start();
+            service.start(stopGeneration);
         }
     }
 

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import org.json.JSONException;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -26,7 +27,24 @@ public final class TrackingScheduleStore {
     /** Stop after repeated HTTP 401 responses. Cleared by any valid start. */
     public static final String STOP_REASON_AUTH = "auth";
 
+    /**
+     * Bumped by every stop request. An app start carries the value it saw when it was requested,
+     * so a start that reaches the service after a later stop is stale. In memory: after a process
+     * death it restarts at 0, so a START that Android delivers to the new process is current,
+     * as it was before this check.
+     */
+    private static final AtomicLong sStopGeneration = new AtomicLong();
+
     private TrackingScheduleStore() {}
+
+    public static long stopGeneration() {
+        return sStopGeneration.get();
+    }
+
+    /** Call before a stop writes its reason or disarms. */
+    public static void newStopGeneration() {
+        sStopGeneration.incrementAndGet();
+    }
 
     /**
      * MODE_MULTI_PROCESS: the SyncAdapter runs in the ":sync" process and must see windows written
@@ -80,14 +98,38 @@ public final class TrackingScheduleStore {
     /** Records why tracking stopped, together with the owner of the current windows. */
     public static synchronized void setStopReason(Context context, String reason) {
         SharedPreferences prefs = prefs(context);
-        SharedPreferences.Editor editor = prefs.edit().putString(KEY_STOP_REASON, reason);
+        // commit(): the reason must survive the process being killed right after the stop.
+        putStopReason(prefs, prefs.edit(), reason).commit();
+    }
+
+    /**
+     * Disarms and records why in one commit (one atomic file write), so a process kill can leave
+     * neither the reason while still armed (a restart would resume) nor the disarm without the
+     * reason (the next app start would resume without asking).
+     */
+    public static synchronized void disarmWithStopReason(Context context, String reason) {
+        SharedPreferences prefs = prefs(context);
+        putStopReason(prefs, prefs.edit().putBoolean(KEY_ARMED, false), reason).commit();
+    }
+
+    /** A valid app start: arms and ends an earlier stop in one commit, for the same reason. */
+    public static synchronized void armClearingStopReason(Context context) {
+        prefs(context).edit()
+                .putBoolean(KEY_ARMED, true)
+                .remove(KEY_STOP_REASON)
+                .remove(KEY_STOP_OWNER)
+                .commit();
+    }
+
+    private static SharedPreferences.Editor putStopReason(SharedPreferences prefs,
+            SharedPreferences.Editor editor, String reason) {
+        editor.putString(KEY_STOP_REASON, reason);
         if (prefs.contains(KEY_OWNER)) {
             editor.putLong(KEY_STOP_OWNER, prefs.getLong(KEY_OWNER, 0));
         } else {
             editor.remove(KEY_STOP_OWNER);
         }
-        // commit(): the reason must survive the process being killed right after the stop.
-        editor.commit();
+        return editor;
     }
 
     public static String getStopReason(Context context) {

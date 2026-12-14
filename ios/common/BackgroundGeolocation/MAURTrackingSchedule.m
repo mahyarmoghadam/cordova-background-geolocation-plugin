@@ -100,6 +100,27 @@ static NSString * const kArmedKey = @"MAURTrackingArmed";
     }
 }
 
++ (void) disarmWithStopReason:(NSString*)reason
+{
+    @synchronized (self) {
+        // Disarm first: should the app die between the two writes, it stays stopped (a
+        // relaunch does not resume); it is never left armed while the reason says stopped.
+        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kArmedKey];
+        [self setStopReason:reason]; // synchronizes; @synchronized is re-entrant
+    }
+}
+
++ (void) armClearingStopReason
+{
+    @synchronized (self) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults removeObjectForKey:kStopReasonKey];
+        [defaults removeObjectForKey:kStopOwnerKey];
+        [defaults setBool:YES forKey:kArmedKey];
+        [defaults synchronize];
+    }
+}
+
 + (BOOL) isArmed
 {
     id armed = [[NSUserDefaults standardUserDefaults] objectForKey:kArmedKey];
