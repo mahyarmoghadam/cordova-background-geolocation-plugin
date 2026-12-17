@@ -135,6 +135,8 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
     private static boolean sIsRunning = false;
     private boolean mIsInForeground = false;
     private volatile boolean mStandbyRequested = false;
+    /** Set in onDestroy(): handler messages queued before it must not run on this instance. */
+    private volatile boolean mDestroyed = false;
     /** Current start was triggered by the schedule/system, not by JS: failures keep it armed. */
     private volatile boolean mScheduleStart = false;
     /**
@@ -259,6 +261,7 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
     @Override
     public void onDestroy() {
         logger.info("Destroying LocationServiceImpl");
+        mDestroyed = true;
 
         // workaround for issue #276
         if (mProvider != null) {
@@ -323,6 +326,13 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         mServiceHandler.post(new Runnable() {
             @Override
             public void run() {
+                if (mDestroyed) {
+                    // Delivered before onDestroy (e.g. queued behind a stopSelf()): this
+                    // instance's executor and provider are gone. A new instance runs it.
+                    redeliver(intent);
+                    return;
+                }
+                mCommandStartId = startId;
                 if (intent == null) {
                     // START_STICKY restart after the process died (e.g. killed right after a
                     // Stop). A system start, not a user action: start() resumes only tracking
@@ -342,7 +352,6 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                 );
 
                 if (hasCommand) {
-                    mCommandStartId = startId;
                     LocationServiceIntentBuilder.Command cmd = getCommand(intent);
                     processCommand(cmd.getId(), cmd.getArgument());
                 } else {
@@ -360,6 +369,25 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         });
 
         return START_STICKY;
+    }
+
+    /** Sends a command that reached a destroyed instance to a new one. */
+    private void redeliver(Intent intent) {
+        if (intent == null) {
+            return; // sticky restart: Android starts a new instance itself
+        }
+        try {
+            boolean foreground = containsCommand(intent)
+                    && getCommand(intent).getId() == CommandId.START_FOREGROUND_SERVICE;
+            if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                getApplicationContext().startForegroundService(intent);
+            } else {
+                getApplicationContext().startService(intent);
+            }
+        } catch (RuntimeException e) {
+            // e.g. background start restrictions; the app re-sends on its next start.
+            logger.warn("Could not hand a command queued before onDestroy to a new instance", e);
+        }
     }
 
     private void processMessage(String message) {
@@ -654,22 +682,27 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
      */
     private synchronized void enterStandby(TrackingSchedule schedule) {
         logger.info("Entering schedule standby");
-        if (sIsRunning && mProvider != null) {
-            mProvider.onStop();
-        }
-        ReminderHelper.cancel(this);
-        mPostLocationTask.clearQueue();
-        mLocationDAO.deleteAllLocations();
+        // Re-arm first: a failing purge below must never cost the wake-up at the next window.
         ScheduleAlarm.scheduleAt(this, schedule.nextWindowStart(System.currentTimeMillis()));
-
-        answerPendingForegroundStart();
-        stopForeground(true);
-        mIsInForeground = false;
-        boolean wasRunning = sIsRunning;
-        sIsRunning = false;
-        stopSelf();
-        if (wasRunning) {
-            broadcastMessage(MSG_ON_SERVICE_STOPPED);
+        try {
+            if (sIsRunning && mProvider != null) {
+                mProvider.onStop();
+            }
+            ReminderHelper.cancel(this);
+            mPostLocationTask.clearQueue();
+            mLocationDAO.deleteAllLocations();
+        } finally {
+            answerPendingForegroundStart();
+            stopForeground(true);
+            mIsInForeground = false;
+            boolean wasRunning = sIsRunning;
+            sIsRunning = false;
+            // Not stopSelf(): commands queued meanwhile (e.g. the start after a permission
+            // grant) would then run on a destroyed instance. A newer command keeps the service.
+            stopSelf(mCommandStartId);
+            if (wasRunning) {
+                broadcastMessage(MSG_ON_SERVICE_STOPPED);
+            }
         }
     }
 
@@ -767,6 +800,9 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                 @Override
                 public void run() {
                     mStandbyRequested = false;
+                    if (mDestroyed) {
+                        return; // a new instance checks its own window
+                    }
                     try {
                         synchronized (LocationServiceImpl.this) {
                             TrackingSchedule schedule = TrackingScheduleStore.load(LocationServiceImpl.this);

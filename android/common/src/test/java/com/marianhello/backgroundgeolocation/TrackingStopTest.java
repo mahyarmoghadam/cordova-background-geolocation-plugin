@@ -384,8 +384,10 @@ public class TrackingStopTest {
                 appStart(CommandId.START, secondStart));
 
         ShadowService shadow = Shadow.extract(service);
-        assertTrue("only stopSelf(id) with an id before start 3, which Android then ignores",
-                shadow.getStopSelfId() > 0 && shadow.getStopSelfId() < 3);
+        // Steps 1 and 2 stop only with their own ids, which Android ignores while start 3 is
+        // queued. Start 3 enters standby (no windows) and ends the service with its own id.
+        assertEquals("every stop is id-scoped; only start 3 may end the service",
+                3, shadow.getStopSelfId());
         assertTrue(TrackingScheduleStore.isArmed(service));
         assertNull(TrackingScheduleStore.getStopReason(service));
     }
@@ -457,6 +459,135 @@ public class TrackingStopTest {
         assertTrue(TrackingScheduleStore.clearStopReasonIfOwner(context, 2L));
         assertNull(TrackingScheduleStore.getStopReason(context));
         assertNull(TrackingScheduleStore.getStopOwner(context));
+    }
+
+    // Regression (emulator, permission grant): commands Android delivered before onDestroy ran
+    // on the destroyed instance; clearQueue() threw RejectedExecutionException on the shut-down
+    // executor, so the standby skipped the purge, the alarm and the service cleanup.
+    @Test
+    public void clearQueueOnAShutDownExecutorDeletesUnpostedLocationsInline() {
+        LocationDAO dao = Mockito.mock(LocationDAO.class);
+        PostLocationTask task = shutDownPostLocationTask(dao);
+
+        task.clearQueue();
+
+        Mockito.verify(dao).deleteUnpostedLocations();
+    }
+
+    @Test
+    public void standbyWithAShutDownExecutorStillReArmsPurgesAndStops() throws Exception {
+        LocationServiceImpl service = stoppableService();
+        LocationDAO dao = Mockito.mock(LocationDAO.class);
+        setField(service, "mPostLocationTask", shutDownPostLocationTask(dao));
+        setField(service, "mLocationDAO", dao);
+        long nextStart = saveWindowInOneHour(service);
+
+        enterStandby(service);
+
+        assertEquals("re-armed for the next window start", nextStart, nextAlarmAt(service));
+        Mockito.verify(dao).deleteUnpostedLocations();
+        Mockito.verify(dao).deleteAllLocations();
+        ShadowService shadow = Shadow.extract(service);
+        assertTrue(shadow.isForegroundStopped());
+        assertTrue(shadow.isStoppedBySelf());
+    }
+
+    @Test
+    public void standbyReArmsAndStopsEvenWhenThePurgeFails() throws Exception {
+        LocationServiceImpl service = stoppableService();
+        LocationDAO dao = Mockito.mock(LocationDAO.class);
+        Mockito.doThrow(new IllegalStateException("database closed")).when(dao).deleteAllLocations();
+        setField(service, "mLocationDAO", dao);
+        long nextStart = saveWindowInOneHour(service);
+
+        try {
+            enterStandby(service);
+            org.junit.Assert.fail("the purge failure must still be reported");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            assertTrue(e.getCause() instanceof IllegalStateException);
+        }
+
+        assertEquals("re-armed for the next window start", nextStart, nextAlarmAt(service));
+        ShadowService shadow = Shadow.extract(service);
+        assertTrue(shadow.isForegroundStopped());
+        assertTrue(shadow.isStoppedBySelf());
+    }
+
+    // The sequence from the emulator log: the first start enters standby while the commands of
+    // the permission grant are already queued. stopSelf() (no id) let Android destroy the
+    // service under them; stopSelf(startId) leaves them to this instance.
+    @Test
+    public void standbyLeavesTheServiceToCommandsQueuedAfterIt() throws Exception {
+        LocationServiceImpl service = startableService();
+        long generation = TrackingScheduleStore.stopGeneration();
+
+        runCommands(service,
+                appStart(CommandId.START_FOREGROUND_SERVICE, generation),
+                new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                        .setCommand(CommandId.STOP_HEADLESS_TASK).build());
+
+        ShadowService shadow = Shadow.extract(service);
+        assertEquals("stopSelf(1), which Android ignores because command 2 is queued",
+                1, shadow.getStopSelfId());
+        assertForegroundObligationAnswered(service);
+        assertTrue(TrackingScheduleStore.isArmed(service));
+    }
+
+    // A command delivered before onDestroy must not run on the destroyed instance (shut-down
+    // executor, no provider, shared static state): a new instance gets it.
+    @Test
+    public void aCommandQueuedBeforeOnDestroyGoesToANewInstance() throws Exception {
+        LocationServiceImpl service = disarmedAfter(TrackingScheduleStore.STOP_REASON_USER);
+        long startAfterTheStop = TrackingScheduleStore.stopGeneration();
+        destroy(service);
+        org.robolectric.shadows.ShadowApplication app = Shadow.extract(RuntimeEnvironment.application);
+        app.clearStartedServices();
+
+        runCommand(service, appStart(CommandId.START, startAfterTheStop));
+
+        assertFalse("the dead instance must not arm", TrackingScheduleStore.isArmed(service));
+        assertEquals(TrackingScheduleStore.STOP_REASON_USER, TrackingScheduleStore.getStopReason(service));
+        Intent redelivered = app.getNextStartedService();
+        assertNotNull("handed to a new instance", redelivered);
+        assertEquals(CommandId.START, LocationServiceIntentBuilder.getCommand(redelivered).getId());
+    }
+
+    private static PostLocationTask shutDownPostLocationTask(LocationDAO dao) {
+        PostLocationTask task = new PostLocationTask(dao,
+                Mockito.mock(PostLocationTask.PostLocationTaskListener.class),
+                Mockito.mock(com.marianhello.bgloc.ConnectivityListener.class));
+        task.shutdown(0); // what onDestroy() does
+        return task;
+    }
+
+    private static long saveWindowInOneHour(Context context) throws org.json.JSONException {
+        long start = System.currentTimeMillis() + 3_600_000L;
+        TrackingScheduleStore.save(context,
+                "[{\"start\":" + start + ",\"end\":" + (start + 3_600_000L) + "}]", 7L);
+        return start;
+    }
+
+    private static void enterStandby(LocationServiceImpl service) throws Exception {
+        Method enterStandby = LocationServiceImpl.class.getDeclaredMethod("enterStandby",
+                com.marianhello.bgloc.schedule.TrackingSchedule.class);
+        enterStandby.setAccessible(true);
+        enterStandby.invoke(service, TrackingScheduleStore.load(service));
+    }
+
+    private static long nextAlarmAt(Context context) {
+        ShadowAlarmManager alarms = Shadow.extract(context.getSystemService(Context.ALARM_SERVICE));
+        ShadowAlarmManager.ScheduledAlarm alarm = alarms.peekNextScheduledAlarm();
+        assertNotNull("an alarm is scheduled", alarm);
+        return alarm.triggerAtTime;
+    }
+
+    /** onDestroy() as Android calls it; the receiver is registered in onCreate(), which tests skip. */
+    private static void destroy(LocationServiceImpl service) throws Exception {
+        Field receiver = LocationServiceImpl.class.getDeclaredField("connectivityChangeReceiver");
+        receiver.setAccessible(true);
+        service.registerReceiver((android.content.BroadcastReceiver) receiver.get(service),
+                new android.content.IntentFilter(android.net.ConnectivityManager.CONNECTIVITY_ACTION));
+        service.onDestroy();
     }
 
     /** What BackgroundGeolocationFacade.stop("user") persists before it sends STOP. */

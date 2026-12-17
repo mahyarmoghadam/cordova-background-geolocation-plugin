@@ -87,12 +87,18 @@ public class PostLocationTask {
     }
 
     public void clearQueue() {
-        mExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                mLocationDAO.deleteUnpostedLocations();
-            }
-        });
+        try {
+            mExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    mLocationDAO.deleteUnpostedLocations();
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            // Already shut down (service destroyed with a command still queued): delete inline,
+            // so nothing unposted survives to be uploaded later.
+            mLocationDAO.deleteUnpostedLocations();
+        }
     }
 
     public void add(final BackgroundLocation location) {
