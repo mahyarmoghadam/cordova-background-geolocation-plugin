@@ -7,6 +7,10 @@ import com.marianhello.logging.LoggerManager;
 import org.json.JSONArray;
 import org.json.JSONException;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -53,6 +57,12 @@ public class PostLocationTask {
     public interface UploadGuard
     {
         boolean isUploadAllowed();
+
+        /**
+         * Fixes taken before this time belong to an earlier tracking window: they are deleted
+         * unsent (see LocationRetention). Only asked while isUploadAllowed() is true.
+         */
+        long oldestUploadableTime();
     }
 
     private volatile UploadGuard mUploadGuard;
@@ -101,6 +111,24 @@ public class PostLocationTask {
         }
     }
 
+    /**
+     * Uploads the unsent fixes (SYNC_PENDING) of the current tracking window, oldest first, if
+     * an upload is allowed now (armed, inside a window, network, url). Fixes of an earlier
+     * window are deleted instead. Safe to call any time; temporary failures keep the rows.
+     */
+    public void flushPending() {
+        try {
+            mExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    postPending();
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            // Shut down: the rows stay stored for the next start.
+        }
+    }
+
     public void add(final BackgroundLocation location) {
         if (mConfig == null) {
             logger.warn("PostLocationTask has no config. Did you called setConfig? Skipping location.");
@@ -143,13 +171,22 @@ public class PostLocationTask {
 
         UploadGuard guard = mUploadGuard;
         if (guard != null && !guard.isUploadAllowed()) {
-            // Queued fix reached the front after the upload window closed: drop it, never sync later.
+            // Queued fix reached the front after the upload window closed (or after a stop):
+            // drop it, never sent later.
+            mLocationDAO.deleteLocationById(locationId);
+            return;
+        }
+        if (guard != null && location.getTime() < guard.oldestUploadableTime()) {
+            // Taken before the current window opened (e.g. a cached fix): never uploaded.
+            logger.debug("Dropping location taken before the current tracking window");
             mLocationDAO.deleteLocationById(locationId);
             return;
         }
 
         if (mHasConnectivity && mConfig.hasValidUrl()) {
-            if (postLocation(location)) {
+            // Older unsent fixes first: the server must never get an older fix after a newer one.
+            if (postPending() && postLocation(location) != RETRY) {
+                // Sent, or refused by the server for good (see postLocation): not kept.
                 mLocationDAO.deleteLocationById(locationId);
 
                 return; // if posted successfully do nothing more
@@ -169,15 +206,73 @@ public class PostLocationTask {
         }
     }
 
-    private boolean postLocation(BackgroundLocation location) {
+    /**
+     * Executor thread only. Posts the SYNC_PENDING fixes oldest first and deletes each one sent.
+     * A row the server refuses for good is dropped, so it cannot block every later upload.
+     * @return true when nothing unsent is left; false when not allowed now or a post failed
+     *     temporarily (the remaining rows stay SYNC_PENDING for the next attempt).
+     */
+    private boolean postPending() {
+        Config config = mConfig;
+        if (config == null || !config.hasValidUrl() || !mHasConnectivity) {
+            return false;
+        }
+        UploadGuard guard = mUploadGuard;
+        if (guard != null && !guard.isUploadAllowed()) {
+            return false;
+        }
+        long oldest = guard != null ? guard.oldestUploadableTime() : Long.MIN_VALUE;
+        List<BackgroundLocation> pending = new ArrayList<BackgroundLocation>();
+        for (BackgroundLocation stored : mLocationDAO.getValidLocations()) {
+            if (stored.getStatus() != BackgroundLocation.SYNC_PENDING) {
+                continue;
+            }
+            if (stored.getTime() < oldest) {
+                // An earlier window's fix (e.g. yesterday's): deleted, never uploaded today.
+                mLocationDAO.deleteLocationById(stored.getLocationId());
+            } else {
+                pending.add(stored);
+            }
+        }
+        Collections.sort(pending, new Comparator<BackgroundLocation>() {
+            @Override
+            public int compare(BackgroundLocation a, BackgroundLocation b) {
+                return a.getTime() < b.getTime() ? -1 : (a.getTime() == b.getTime() ? 0 : 1);
+            }
+        });
+        for (BackgroundLocation stored : pending) {
+            if (postLocation(stored) == RETRY) {
+                return false;
+            }
+            mLocationDAO.deleteLocationById(stored.getLocationId());
+        }
+        return true;
+    }
+
+    /** postLocation() results. */
+    static final int SENT = 0;
+    /** Temporary (network, auth, server, configuration): keep the fix and stop for now. */
+    static final int RETRY = 1;
+    /** The server refused this fix itself, or it cannot be encoded: retrying cannot help. */
+    static final int REJECTED = 2;
+
+    /**
+     * Only payload-specific refusals count as REJECTED. Auth and endpoint errors (401, 403,
+     * 404, ...) would hit every row, so they are retried rather than dropping the backlog.
+     */
+    static boolean isRejectedByServer(int responseCode) {
+        return responseCode == 400 || responseCode == 409 || responseCode == 413 || responseCode == 422;
+    }
+
+    private int postLocation(BackgroundLocation location) {
         logger.debug("Executing PostLocationTask#postLocation");
         JSONArray jsonLocations = new JSONArray();
 
         try {
             jsonLocations.put(mConfig.getTemplate().locationToJson(location));
         } catch (JSONException e) {
-            logger.warn("Location to json failed: {}", location.toString());
-            return false;
+            logger.warn("Location to json failed, dropping it: {}", location.toString());
+            return REJECTED;
         }
 
         String url = mConfig.getUrl();
@@ -189,7 +284,7 @@ public class PostLocationTask {
         } catch (Exception e) {
             mHasConnectivity = mConnectivityListener.hasConnectivity();
             logger.warn("Error while posting locations: {}", e.getMessage());
-            return false;
+            return RETRY;
         }
 
         if (responseCode == 285) {
@@ -213,11 +308,14 @@ public class PostLocationTask {
         // All 2xx statuses are okay
         boolean isStatusOkay = responseCode >= 200 && responseCode < 300;
 
-        if (!isStatusOkay) {
-            logger.warn("Server error while posting locations responseCode: {}", responseCode);
-            return false;
+        if (isStatusOkay) {
+            return SENT;
         }
-
-        return true;
+        if (isRejectedByServer(responseCode)) {
+            logger.warn("Server refused location (responseCode: {}): dropping it", responseCode);
+            return REJECTED;
+        }
+        logger.warn("Server error while posting locations responseCode: {}", responseCode);
+        return RETRY;
     }
 }

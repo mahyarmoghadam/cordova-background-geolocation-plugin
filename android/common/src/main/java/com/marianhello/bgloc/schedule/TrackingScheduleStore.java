@@ -86,6 +86,21 @@ public final class TrackingScheduleStore {
         editor.apply();
     }
 
+    /** The app user the stored windows belong to, or null. */
+    public static Long getOwner(Context context) {
+        SharedPreferences prefs = prefs(context);
+        return prefs.contains(KEY_OWNER) ? prefs.getLong(KEY_OWNER, 0L) : null;
+    }
+
+    /**
+     * Stored fixes may be uploaded only inside a tracking window while tracking is armed: a
+     * user Stop, a mode change away from live or a logout disarms, and their fixes must never
+     * be sent, even when deleting them failed.
+     */
+    public static boolean isUploadAllowed(Context context, long nowMs) {
+        return isArmed(context) && load(context).isAllowed(nowMs);
+    }
+
     public static boolean isArmed(Context context) {
         return prefs(context).getBoolean(KEY_ARMED, false);
     }

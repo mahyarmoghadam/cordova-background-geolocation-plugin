@@ -474,8 +474,9 @@ public class TrackingStopTest {
         Mockito.verify(dao).deleteUnpostedLocations();
     }
 
+    // A window end: that window's fixes can never be uploaded any more, so they are deleted.
     @Test
-    public void standbyWithAShutDownExecutorStillReArmsPurgesAndStops() throws Exception {
+    public void standbyAtAWindowEndWithAShutDownExecutorStillReArmsDeletesAndStops() throws Exception {
         LocationServiceImpl service = stoppableService();
         LocationDAO dao = Mockito.mock(LocationDAO.class);
         setField(service, "mPostLocationTask", shutDownPostLocationTask(dao));
@@ -493,20 +494,43 @@ public class TrackingStopTest {
     }
 
     @Test
-    public void standbyReArmsAndStopsEvenWhenThePurgeFails() throws Exception {
+    public void standbyReArmsAndStopsEvenWhenKeepingTheQueueFails() throws Exception {
         LocationServiceImpl service = stoppableService();
         LocationDAO dao = Mockito.mock(LocationDAO.class);
-        Mockito.doThrow(new IllegalStateException("database closed")).when(dao).deleteAllLocations();
+        Mockito.doThrow(new IllegalStateException("database closed")).when(dao).deleteUnpostedLocations();
+        setField(service, "mPostLocationTask", shutDownPostLocationTask(dao));
         setField(service, "mLocationDAO", dao);
         long nextStart = saveWindowInOneHour(service);
 
         try {
             enterStandby(service);
-            org.junit.Assert.fail("the purge failure must still be reported");
+            org.junit.Assert.fail("the failure must still be reported");
         } catch (java.lang.reflect.InvocationTargetException e) {
             assertTrue(e.getCause() instanceof IllegalStateException);
         }
 
+        assertEquals("re-armed for the next window start", nextStart, nextAlarmAt(service));
+        ShadowService shadow = Shadow.extract(service);
+        assertTrue(shadow.isForegroundStopped());
+        assertTrue(shadow.isStoppedBySelf());
+    }
+
+    // A failing delete is logged and retried at the next evaluation or start; it must not cost
+    // the wake-up alarm or the stop, and uploads stay bound to the fix's own window anyway.
+    @Test
+    public void standbyReArmsAndStopsEvenWhenDeletingTheStoredFixesFails() throws Exception {
+        LocationServiceImpl service = stoppableService();
+        LocationDAO dao = Mockito.mock(LocationDAO.class);
+        Mockito.doThrow(new IllegalStateException("database closed")).when(dao).deleteAllLocations();
+        org.slf4j.Logger log = Mockito.mock(org.slf4j.Logger.class);
+        setField(service, "logger", log);
+        setField(service, "mPostLocationTask", shutDownPostLocationTask(dao));
+        setField(service, "mLocationDAO", dao);
+        long nextStart = saveWindowInOneHour(service);
+
+        enterStandby(service);
+
+        Mockito.verify(log).error(Mockito.eq("Deleting expired stored locations failed"), Mockito.any(Throwable.class));
         assertEquals("re-armed for the next window start", nextStart, nextAlarmAt(service));
         ShadowService shadow = Shadow.extract(service);
         assertTrue(shadow.isForegroundStopped());
@@ -550,6 +574,285 @@ public class TrackingStopTest {
         Intent redelivered = app.getNextStartedService();
         assertNotNull("handed to a new instance", redelivered);
         assertEquals(CommandId.START, LocationServiceIntentBuilder.getCommand(redelivered).getId());
+    }
+
+    // ---- Unsent location retention (stale schedule after a forward clock jump) ----
+
+    private static final long DAY = 24L * 3_600_000L;
+
+    // An overdue window-end alarm evaluated against an expired list (the emulator case: clock
+    // moved past the last pushed window). Every stored fix was taken in a window that has
+    // ended, so none may be uploaded later: they are deleted. Native stays armed and the app's
+    // next windows push starts tracking again.
+    @Test
+    public void anOverdueAlarmOnAnExpiredListDeletesTheEndedWindowsFixesAndAJsPushResumes() throws Exception {
+        LocationServiceImpl service = startableService();
+        LocationDAO dao = realDao(service);
+        PostLocationTask post = idlePostTask(dao);
+        setField(service, "mLocationDAO", dao);
+        setField(service, "mPostLocationTask", post);
+        long now = System.currentTimeMillis();
+        TrackingScheduleStore.save(service, windowJson(now - 100 * DAY, now - 100 * DAY + 8 * 3_600_000L), 7L);
+        TrackingScheduleStore.setArmed(service, true);
+        storeFix(dao, now - 100 * DAY + 3_600_000L, false); // queued, not posted yet
+        storeFix(dao, now - 100 * DAY + 3_700_000L, true);  // post failed earlier
+        setRunning(true);
+        org.robolectric.shadows.ShadowApplication app = Shadow.extract(RuntimeEnvironment.application);
+        app.clearStartedServices();
+
+        new com.marianhello.bgloc.schedule.ScheduleReceiver().onReceive(service,
+                new Intent(com.marianhello.bgloc.schedule.ScheduleReceiver.ACTION_EVALUATE));
+        Intent evaluate = app.getNextStartedService();
+        assertEquals(CommandId.EVALUATE_SCHEDULE, LocationServiceIntentBuilder.getCommand(evaluate).getId());
+        runCommand(service, evaluate);
+        post.shutdown(5); // let the queued clearQueue() finish
+
+        assertFalse("standby", LocationServiceImpl.isRunning());
+        assertTrue("stays armed", TrackingScheduleStore.isArmed(service));
+        assertEquals("nothing of the ended window waits for an upload", 0, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+        assertEquals(0, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.POST_PENDING));
+
+        ScheduleEvaluator.saveWindows(service, windowJson(now - 3_600_000L, now + 3_600_000L), 7L, dao);
+        ScheduleEvaluator.evaluate(service, true);
+
+        Intent resume = app.getNextStartedService();
+        assertNotNull("the new windows start tracking", resume);
+        assertEquals(CommandId.START_FOREGROUND_SERVICE, LocationServiceIntentBuilder.getCommand(resume).getId());
+        assertEquals(ScheduleEvaluator.START_ORIGIN_SCHEDULE, LocationServiceIntentBuilder.getCommand(resume).getArgument());
+    }
+
+    // The requirement: a workday's fixes are never uploaded the next day. At a window end
+    // everything unsent is deleted.
+    @Test
+    public void aWindowEndDeletesThatWindowsUnsentFixes() throws Exception {
+        LocationServiceImpl service = startableService();
+        LocationDAO dao = realDao(service);
+        PostLocationTask post = idlePostTask(dao);
+        setField(service, "mLocationDAO", dao);
+        setField(service, "mPostLocationTask", post);
+        long now = System.currentTimeMillis();
+        long nextStart = now + DAY;
+        TrackingScheduleStore.save(service, "[" + windowObject(now - 3_600_000L, now - 1_000L) + ","
+                + windowObject(nextStart, nextStart + 3_600_000L) + "]", 7L);
+        TrackingScheduleStore.setArmed(service, true);
+        storeFix(dao, now - 60_000L, true);
+        storeFix(dao, now - 30_000L, true);
+        storeFix(dao, now - 10_000L, false);
+        setRunning(true);
+
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.EVALUATE_SCHEDULE).build());
+        post.shutdown(5);
+
+        assertFalse(LocationServiceImpl.isRunning());
+        assertEquals(nextStart, nextAlarmAt(service));
+        assertEquals(0, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+        assertEquals(0, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.POST_PENDING));
+    }
+
+    // An accidental stop inside an open window (a refused scheduled start, a stray standby) must
+    // not cost that window's fixes; only what was taken before the window opened goes.
+    @Test
+    public void aStandbyInsideAnOpenWindowKeepsThatWindowsFixes() throws Exception {
+        LocationServiceImpl service = stoppableService();
+        LocationDAO dao = realDao(service);
+        setField(service, "mLocationDAO", dao);
+        setField(service, "mPostLocationTask", idlePostTask(dao));
+        long now = System.currentTimeMillis();
+        TrackingScheduleStore.save(service, windowJson(now - 3_600_000L, now + 3_600_000L), 7L);
+        storeFix(dao, now - 2 * 3_600_000L, true); // before the window opened
+        storeFix(dao, now - 1_800_000L, true);
+        storeFix(dao, now - 60_000L, true);
+
+        enterStandby(service);
+
+        assertEquals(2, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+        assertEquals(1, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.DELETED));
+    }
+
+    // Privacy: unsent fixes of a previous user (session expired, someone else logged in) must
+    // never be uploaded with the new user's session.
+    @Test
+    public void windowsOfAnotherUserPurgeTheStoredFixesButTheSameUsersKeepThem() throws Exception {
+        LocationServiceImpl service = startableService();
+        LocationDAO dao = realDao(service);
+        long now = System.currentTimeMillis();
+        ScheduleEvaluator.saveWindows(service, windowJson(now + DAY, now + DAY + 3_600_000L), 7L, dao);
+        storeFix(dao, now - 60_000L, true);
+
+        ScheduleEvaluator.saveWindows(service, windowJson(now + 2 * DAY, now + 2 * DAY + 3_600_000L), 7L, dao);
+        assertEquals("same user: kept", 1, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+
+        ScheduleEvaluator.saveWindows(service, windowJson(now + DAY, now + DAY + 3_600_000L), 8L, dao);
+        assertEquals("other user: purged", 0, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+        assertEquals(Long.valueOf(8L), TrackingScheduleStore.getOwner(service));
+    }
+
+    // ---- upload gate: an open window AND armed tracking (consent, no user Stop) ----
+
+    @Test
+    public void uploadsNeedAnOpenWindowAndArmedTracking() throws Exception {
+        Context context = RuntimeEnvironment.application;
+        long now = System.currentTimeMillis();
+        TrackingScheduleStore.save(context, windowJson(now - 3_600_000L, now + 3_600_000L), 7L);
+
+        TrackingScheduleStore.setArmed(context, true);
+        assertTrue("armed, inside a window", TrackingScheduleStore.isUploadAllowed(context, now));
+
+        TrackingScheduleStore.setArmed(context, false);
+        assertFalse("user Stop, mode off or logout: never upload, even inside a window",
+                TrackingScheduleStore.isUploadAllowed(context, now));
+
+        TrackingScheduleStore.setArmed(context, true);
+        assertFalse("armed, after the window", TrackingScheduleStore.isUploadAllowed(context, now + 2 * 3_600_000L));
+        assertFalse("armed, expired window list (clock jump)",
+                TrackingScheduleStore.isUploadAllowed(context, now + 100 * DAY));
+    }
+
+    // ---- stopSelf(startId) in evaluateSchedule() ----
+
+    // stopSelf() (no id) let Android destroy the service under a command queued behind the
+    // evaluation; with a startForegroundService() queued, that is a "did not call
+    // startForeground()" crash.
+    @Test
+    public void anEvaluationWhileDisarmedLeavesTheServiceToACommandQueuedBehindIt() throws Exception {
+        LocationServiceImpl service = disarmedAfter(TrackingScheduleStore.STOP_REASON_USER);
+
+        runCommands(service,
+                new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                        .setCommand(CommandId.EVALUATE_SCHEDULE).build(),
+                new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                        .setCommand(CommandId.STOP_HEADLESS_TASK).build());
+
+        ShadowService shadow = Shadow.extract(service);
+        assertEquals("stopSelf(1), which Android ignores because command 2 is queued",
+                1, shadow.getStopSelfId());
+    }
+
+    @Test
+    public void anEvaluationOutsideAWindowLeavesTheServiceToACommandQueuedBehindIt() throws Exception {
+        LocationServiceImpl service = startableService();
+        TrackingScheduleStore.setArmed(service, true);
+        long nextStart = saveWindowInOneHour(service);
+
+        runCommands(service,
+                new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                        .setCommand(CommandId.EVALUATE_SCHEDULE).build(),
+                new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                        .setCommand(CommandId.STOP_HEADLESS_TASK).build());
+
+        ShadowService shadow = Shadow.extract(service);
+        assertEquals(1, shadow.getStopSelfId());
+        assertEquals(nextStart, nextAlarmAt(service));
+    }
+
+    @Test
+    public void aScheduledStartQueuedBehindAnEvaluationOutsideAWindowStillAnswersStartForeground() throws Exception {
+        LocationServiceImpl service = startableService();
+        TrackingScheduleStore.setArmed(service, true);
+        long nextStart = saveWindowInOneHour(service);
+
+        runCommands(service,
+                new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                        .setCommand(CommandId.EVALUATE_SCHEDULE).build(),
+                new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                        .setCommand(CommandId.START_FOREGROUND_SERVICE, ScheduleEvaluator.START_ORIGIN_SCHEDULE).build());
+
+        assertForegroundObligationAnswered(service);
+        ShadowService shadow = Shadow.extract(service);
+        assertEquals("the queued start ends the service with its own id", 2, shadow.getStopSelfId());
+        assertTrue(TrackingScheduleStore.isArmed(service));
+        assertEquals(nextStart, nextAlarmAt(service));
+    }
+
+    // ---- window-end check when the alarm may be late (inexact) ----
+
+    @Test
+    public void theWindowEndCheckEntersStandbyOnceTheWindowIsOver() throws Exception {
+        LocationServiceImpl service = startableService();
+        LocationDAO dao = realDao(service);
+        PostLocationTask post = idlePostTask(dao);
+        setField(service, "mLocationDAO", dao);
+        setField(service, "mPostLocationTask", post);
+        TrackingScheduleStore.setArmed(service, true);
+        long nextStart = saveWindowInOneHour(service);
+        storeFix(dao, System.currentTimeMillis() - 60_000L, true);
+        setRunning(true);
+        Field check = LocationServiceImpl.class.getDeclaredField("mWindowEndCheck");
+        check.setAccessible(true);
+
+        ((Runnable) check.get(service)).run();
+        post.shutdown(5);
+
+        assertFalse(LocationServiceImpl.isRunning());
+        assertEquals(nextStart, nextAlarmAt(service));
+        assertEquals("the ended window's fix is deleted", 0, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+    }
+
+    @Test
+    public void theWindowEndCheckDoesNothingOnceTheServiceStopped() throws Exception {
+        LocationServiceImpl service = startableService();
+        TrackingScheduleStore.setArmed(service, true);
+        saveWindowInOneHour(service);
+        Field check = LocationServiceImpl.class.getDeclaredField("mWindowEndCheck");
+        check.setAccessible(true);
+
+        ((Runnable) check.get(service)).run();
+
+        ShadowService shadow = Shadow.extract(service);
+        assertFalse("no evaluation, no stop", shadow.isStoppedBySelf());
+    }
+
+    private static LocationDAO realDao(Context context) {
+        LocationDAO dao = new com.marianhello.bgloc.data.sqlite.SQLiteLocationDAO(
+                new com.marianhello.bgloc.data.sqlite.SQLiteOpenHelper(context).getWritableDatabase());
+        dao.deleteAllLocations();
+        return dao;
+    }
+
+    /** No url: never uploads, so the rows only change through the service. */
+    private static PostLocationTask idlePostTask(LocationDAO dao) {
+        PostLocationTask task = new PostLocationTask(dao,
+                Mockito.mock(PostLocationTask.PostLocationTaskListener.class),
+                Mockito.mock(com.marianhello.bgloc.ConnectivityListener.class));
+        task.setConfig(Config.getDefault());
+        return task;
+    }
+
+    private static long storeFix(LocationDAO dao, long time, boolean postFailed) {
+        com.marianhello.bgloc.data.BackgroundLocation fix = new com.marianhello.bgloc.data.BackgroundLocation();
+        fix.setTime(time);
+        fix.setLatitude(52.52);
+        fix.setLongitude(13.40);
+        long id = dao.persistLocation(fix);
+        if (postFailed) {
+            dao.updateLocationForSync(id);
+        }
+        return id;
+    }
+
+    private static int countWithStatus(LocationDAO dao, int status) {
+        int count = 0;
+        for (com.marianhello.bgloc.data.BackgroundLocation stored : dao.getAllLocations()) {
+            if (stored.getStatus() == status) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static String windowObject(long start, long end) {
+        return "{\"start\":" + start + ",\"end\":" + end + "}";
+    }
+
+    private static String windowJson(long start, long end) {
+        return "[" + windowObject(start, end) + "]";
+    }
+
+    private static void setRunning(boolean running) throws Exception {
+        Field field = LocationServiceImpl.class.getDeclaredField("sIsRunning");
+        field.setAccessible(true);
+        field.set(null, running);
     }
 
     private static PostLocationTask shutDownPostLocationTask(LocationDAO dao) {

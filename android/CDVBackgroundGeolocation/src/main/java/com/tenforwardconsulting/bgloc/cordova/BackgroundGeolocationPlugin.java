@@ -457,7 +457,7 @@ public class BackgroundGeolocationPlugin extends CordovaPlugin implements Plugin
                     try {
                         JSONArray windows = data.optJSONArray(0);
                         Long owner = data.isNull(1) ? null : data.optLong(1);
-                        TrackingScheduleStore.save(getContext(), windows != null ? windows.toString() : "[]", owner);
+                        ScheduleEvaluator.saveWindows(getContext(), windows != null ? windows.toString() : "[]", owner);
                         ScheduleEvaluator.evaluate(getContext(), true);
                         callbackContext.success();
                     } catch (Throwable e) {

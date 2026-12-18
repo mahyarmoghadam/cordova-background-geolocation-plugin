@@ -36,10 +36,13 @@ public final class ScheduleEvaluator {
         long now = System.currentTimeMillis();
         boolean allowed = schedule.isAllowed(now);
 
-        if (!allowed && !LocationServiceImpl.isRunning()) {
-            // Process may have died inside a window: never let stored fixes upload later
-            // (SyncAdapter) from outside a window. A running service purges in enterStandby().
-            purgeStoredLocations(context);
+        if (schedule.isExpired(now)) {
+            logger.warn("Tracking windows expired (clock past the last window): waiting for new windows from the app");
+        }
+        if (!LocationServiceImpl.isRunning()) {
+            // A running service does this itself (start, standby). Fixes whose window has ended
+            // are deleted, never uploaded in a later one.
+            purgeExpiredLocations(context, schedule, now);
         }
 
         if (!TrackingScheduleStore.isArmed(context)) {
@@ -84,6 +87,17 @@ public final class ScheduleEvaluator {
         }
     }
 
+    private static void purgeExpiredLocations(Context context, TrackingSchedule schedule, long now) {
+        try {
+            int deleted = LocationRetention.purge(DAOFactory.createLocationDAO(context), schedule, now);
+            if (deleted > 0) {
+                logger.info("Deleted {} stored locations that can no longer be uploaded", deleted);
+            }
+        } catch (RuntimeException e) {
+            logger.error("Deleting expired stored locations failed", e);
+        }
+    }
+
     private static boolean hasStartPermissions(Context context, boolean fromForeground) {
         if (!BackgroundGeolocationFacade.hasPermissions(context, BackgroundGeolocationFacade.PERMISSIONS)) {
             return false;
@@ -96,11 +110,29 @@ public final class ScheduleEvaluator {
                 || BackgroundGeolocationFacade.hasPermissions(context, BACKGROUND_PERMISSIONS);
     }
 
-    private static void purgeStoredLocations(Context context) {
-        try {
-            DAOFactory.createLocationDAO(context).deleteAllLocations();
-        } catch (RuntimeException e) {
-            logger.error("Purging stored locations failed", e);
+    /**
+     * Stores the app's windows. Unsent fixes of another app user are purged first: they must
+     * never be uploaded with the new user's session in one of the new user's windows.
+     */
+    public static void saveWindows(Context context, String json, Long owner) throws org.json.JSONException {
+        saveWindows(context, json, owner, null);
+    }
+
+    /** @param dao the store to purge; null: the app's (DAOFactory). */
+    public static void saveWindows(Context context, String json, Long owner,
+                                   com.marianhello.bgloc.data.LocationDAO dao) throws org.json.JSONException {
+        Long previous = TrackingScheduleStore.getOwner(context);
+        if (previous != null && !previous.equals(owner)) {
+            logger.info("Tracking windows of another user: purging stored locations");
+            try {
+                (dao != null ? dao : DAOFactory.createLocationDAO(context)).deleteAllLocations();
+            } catch (RuntimeException e) {
+                // Fail closed: the new user's windows are not stored (the push fails and the app
+                // retries), so no window of theirs can upload the previous user's fixes.
+                logger.error("Purging another user's stored locations failed", e);
+                throw e;
+            }
         }
+        TrackingScheduleStore.save(context, json, owner);
     }
 }

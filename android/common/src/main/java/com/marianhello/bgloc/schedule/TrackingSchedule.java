@@ -59,18 +59,41 @@ public final class TrackingSchedule {
         return windows != null;
     }
 
+    /**
+     * True when the list ran out: every window ended before now (e.g. the clock moved past
+     * the horizon the app pushed). Then native cannot tell working hours from free time and
+     * must wait for new windows from the app. An empty list is a real "never" (no working time).
+     */
+    public boolean isExpired(long nowMs) {
+        if (windows == null || windows.isEmpty()) {
+            return false;
+        }
+        return nowMs >= windows.get(windows.size() - 1)[1];
+    }
+
     public boolean isAllowed(long nowMs) {
         return !isRestricted() || currentWindowEnd(nowMs) != null;
     }
 
     /** End of the window containing now, or null. */
     public Long currentWindowEnd(long nowMs) {
+        long[] window = currentWindow(nowMs);
+        return window != null ? window[1] : null;
+    }
+
+    /** Start of the window containing now, or null. */
+    public Long currentWindowStart(long nowMs) {
+        long[] window = currentWindow(nowMs);
+        return window != null ? window[0] : null;
+    }
+
+    private long[] currentWindow(long nowMs) {
         if (windows == null) {
             return null;
         }
         for (long[] w : windows) {
             if (nowMs >= w[0] && nowMs < w[1]) {
-                return w[1];
+                return w;
             }
         }
         return null;

@@ -56,6 +56,7 @@ import com.marianhello.bgloc.headless.TaskRunnerFactory;
 import com.marianhello.bgloc.provider.LocationProvider;
 import com.marianhello.bgloc.provider.LocationProviderFactory;
 import com.marianhello.bgloc.provider.ProviderDelegate;
+import com.marianhello.bgloc.schedule.LocationRetention;
 import com.marianhello.bgloc.schedule.ScheduleAlarm;
 import com.marianhello.bgloc.schedule.ScheduleEvaluator;
 import com.marianhello.bgloc.schedule.TrackingSchedule;
@@ -250,7 +251,13 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         mPostLocationTask.setUploadGuard(new PostLocationTask.UploadGuard() {
             @Override
             public boolean isUploadAllowed() {
-                return TrackingScheduleStore.load(LocationServiceImpl.this).isAllowed(System.currentTimeMillis());
+                return TrackingScheduleStore.isUploadAllowed(LocationServiceImpl.this, System.currentTimeMillis());
+            }
+
+            @Override
+            public long oldestUploadableTime() {
+                long now = System.currentTimeMillis();
+                return LocationRetention.oldestUploadableTime(TrackingScheduleStore.load(LocationServiceImpl.this), now);
             }
         });
 
@@ -262,6 +269,7 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
     public void onDestroy() {
         logger.info("Destroying LocationServiceImpl");
         mDestroyed = true;
+        cancelWindowEndCheck();
 
         // workaround for issue #276
         if (mProvider != null) {
@@ -512,13 +520,17 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
             enterStandby(schedule);
             return;
         }
-        ScheduleAlarm.scheduleAt(this, schedule.currentWindowEnd(now));
+        scheduleWindowEnd(schedule.currentWindowEnd(now));
 
         logger.debug("Will start service with: {}", mConfig.toString());
 
         mPostLocationTask.setConfig(mConfig);
         mPostLocationTask.clearQueue();
         mPostLocationTask.resetAuthFailures();
+        // A new window: what an earlier window (e.g. yesterday) could not send is deleted, not
+        // sent late. Then retry this window's unsent fixes (after a restart inside it).
+        purgeExpiredLocations(schedule, now);
+        mPostLocationTask.flushPending();
 
         LocationProviderFactory spf = sLocationProviderFactory != null
                 ? sLocationProviderFactory : new LocationProviderFactory(this);
@@ -676,21 +688,25 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
     }
 
     /**
-     * Outside working hours: stop collecting, purge stored locations, remove the foreground
-     * notification and wake up again at the next window start.
+     * Outside working hours: stop collecting, delete the fixes that can no longer be uploaded
+     * (see LocationRetention: all of them at a window end, none of the current window when
+     * the standby comes inside one), remove the foreground notification and wake up again
+     * at the next window start.
      * Does not call stop(): the schedule stays armed. Must run on the service handler thread.
      */
     private synchronized void enterStandby(TrackingSchedule schedule) {
         logger.info("Entering schedule standby");
-        // Re-arm first: a failing purge below must never cost the wake-up at the next window.
-        ScheduleAlarm.scheduleAt(this, schedule.nextWindowStart(System.currentTimeMillis()));
+        // Re-arm first: a failure below must never cost the wake-up at the next window.
+        long now = System.currentTimeMillis();
+        ScheduleAlarm.scheduleAt(this, schedule.nextWindowStart(now));
+        cancelWindowEndCheck();
         try {
             if (sIsRunning && mProvider != null) {
                 mProvider.onStop();
             }
             ReminderHelper.cancel(this);
+            purgeExpiredLocations(schedule, now);
             mPostLocationTask.clearQueue();
-            mLocationDAO.deleteAllLocations();
         } finally {
             answerPendingForegroundStart();
             stopForeground(true);
@@ -755,13 +771,26 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         mForegroundStartPending = false;
     }
 
+    /** Retention pass; a storage failure must never break a start or a standby. */
+    private void purgeExpiredLocations(TrackingSchedule schedule, long now) {
+        try {
+            int deleted = LocationRetention.purge(mLocationDAO, schedule, now);
+            if (deleted > 0) {
+                logger.info("Deleted {} stored locations that can no longer be uploaded", deleted);
+            }
+        } catch (RuntimeException e) {
+            logger.error("Deleting expired stored locations failed", e);
+        }
+    }
+
     /** EVALUATE_SCHEDULE command (alarm at window start/end or new windows from JS). */
     private synchronized void evaluateSchedule() {
         if (!TrackingScheduleStore.isArmed(this)) {
             // A stop raced with this command: no alarm, no start. A running service gets the
             // STOP command next.
             if (!sIsRunning) {
-                stopSelf();
+                // stopSelf(startId): a start queued behind this command keeps the service.
+                stopSelf(mCommandStartId);
             }
             return;
         }
@@ -774,13 +803,44 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                 // Already in standby (the command raced with it): only re-arm the alarm.
                 // Sent with startService(), so there is no startForeground() obligation.
                 ScheduleAlarm.scheduleAt(this, schedule.nextWindowStart(now));
-                stopSelf();
+                purgeExpiredLocations(schedule, now);
+                // stopSelf(startId): a start queued behind this command keeps the service.
+                stopSelf(mCommandStartId);
             }
         } else if (!sIsRunning) {
             mScheduleStart = true;
             startForegroundService();
         } else {
-            ScheduleAlarm.scheduleAt(this, schedule.currentWindowEnd(now));
+            scheduleWindowEnd(schedule.currentWindowEnd(now));
+        }
+    }
+
+    /** Re-evaluates at the window end when the alarm for it is inexact (may be an hour late). */
+    private final Runnable mWindowEndCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (sIsRunning && !mDestroyed) {
+                evaluateSchedule();
+            }
+        }
+    };
+
+    /**
+     * The window-end alarm, plus a check on the service thread when that alarm is inexact, so
+     * a missing "Alarms & reminders" access does not keep tracking running past the window.
+     * The handler clock pauses in deep sleep; the alarm and dropIfOutsideWindow() still apply.
+     */
+    private void scheduleWindowEnd(Long end) {
+        boolean exact = ScheduleAlarm.scheduleAt(this, end);
+        cancelWindowEndCheck();
+        if (!exact && end != null && mServiceHandler != null) {
+            mServiceHandler.postDelayed(mWindowEndCheck, Math.max(0L, end - System.currentTimeMillis()));
+        }
+    }
+
+    private void cancelWindowEndCheck() {
+        if (mServiceHandler != null) {
+            mServiceHandler.removeCallbacks(mWindowEndCheck);
         }
     }
 
@@ -1169,6 +1229,10 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         public void onReceive(Context context, Intent intent) {
             boolean hasConnectivity = isNetworkAvailable();
             mPostLocationTask.setHasConnectivity(hasConnectivity);
+            if (hasConnectivity) {
+                // Back online: send what failed meanwhile (only inside a tracking window).
+                mPostLocationTask.flushPending();
+            }
             logger.info("Network condition changed has connectivity: {}", hasConnectivity);
         }
     };
