@@ -2,8 +2,8 @@ package com.marianhello.bgloc.schedule;
 
 import org.junit.Test;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class LocationRetentionTest {
     private static final long HOUR = 3_600_000L;
@@ -20,38 +20,51 @@ public class LocationRetentionTest {
     }
 
     @Test
-    public void insideAWindowOnlyThatWindowsFixesAreUploadable() throws Exception {
+    public void insideAWindowOnlyThatWindowsFixesAreUploadableAndKept() throws Exception {
         TrackingSchedule s = windows(NOW - DAY - HOUR, NOW - DAY + 7 * HOUR, NOW - HOUR, NOW + 7 * HOUR);
 
-        assertEquals("yesterday's fixes are out", NOW - HOUR, LocationRetention.oldestUploadableTime(s, NOW));
-        assertEquals(Long.valueOf(NOW - HOUR), s.currentWindowStart(NOW));
+        assertTrue(LocationRetention.isUploadable(s, NOW - HOUR, NOW));
+        assertTrue(LocationRetention.isKept(s, NOW - HOUR, NOW));
+        assertFalse("before the window opened", LocationRetention.isUploadable(s, NOW - HOUR - 1, NOW));
+        assertFalse("yesterday's window", LocationRetention.isUploadable(s, NOW - DAY + HOUR, NOW));
+        assertFalse(LocationRetention.isKept(s, NOW - DAY + HOUR, NOW));
+        assertFalse("stamped after the window end", LocationRetention.isUploadable(s, NOW + 7 * HOUR, NOW));
+        assertFalse(LocationRetention.isKept(s, NOW + 7 * HOUR, NOW));
     }
 
     @Test
-    public void afterARealWindowEndNothingIsUploadable() throws Exception {
+    public void afterAWindowEndTheListConfirmsNothingIsUploadableOrKept() throws Exception {
         TrackingSchedule s = windows(NOW - 9 * HOUR, NOW - HOUR, NOW + 15 * HOUR, NOW + 23 * HOUR);
 
-        assertEquals(Long.MAX_VALUE, LocationRetention.oldestUploadableTime(s, NOW));
-        assertNull(s.currentWindowStart(NOW));
+        assertFalse(LocationRetention.isUploadable(s, NOW - 2 * HOUR, NOW));
+        assertFalse(LocationRetention.isKept(s, NOW - 2 * HOUR, NOW));
     }
 
     @Test
-    public void afterTheLastListedWindowNothingIsUploadableEither() throws Exception {
+    public void onAnExpiredListFixesAreHeldFor24HoursButNeverUploadable() throws Exception {
         TrackingSchedule s = windows(NOW - 9 * HOUR, NOW - HOUR);
 
-        assertEquals(Long.MAX_VALUE, LocationRetention.oldestUploadableTime(s, NOW));
+        assertFalse(LocationRetention.isUploadable(s, NOW - 2 * HOUR, NOW));
+        assertTrue("held until the app confirms", LocationRetention.isKept(s, NOW - 2 * HOUR, NOW));
+        assertFalse("but not past 24 hours", LocationRetention.isKept(s, NOW - DAY - 1, NOW));
     }
 
     @Test
-    public void nothingIsKeptLongerThan24HoursEvenInsideOneLongWindow() throws Exception {
+    public void nothingIsUploadableOrKeptPast24HoursEvenInsideOneLongWindow() throws Exception {
         TrackingSchedule s = windows(NOW - 3 * DAY, NOW + DAY);
 
-        assertEquals(NOW - DAY, LocationRetention.oldestUploadableTime(s, NOW));
-        assertEquals(NOW - DAY, LocationRetention.oldestUploadableTime(TrackingSchedule.unrestricted(), NOW));
+        assertTrue(LocationRetention.isUploadable(s, NOW - DAY, NOW));
+        assertFalse(LocationRetention.isUploadable(s, NOW - DAY - 1, NOW));
+        assertFalse(LocationRetention.isKept(s, NOW - DAY - 1, NOW));
+        assertFalse(LocationRetention.isUploadable(TrackingSchedule.unrestricted(), NOW - DAY - 1, NOW));
+        assertTrue(LocationRetention.isUploadable(TrackingSchedule.unrestricted(), NOW - DAY, NOW));
     }
 
     @Test
-    public void withAnEmptyListNothingIsUploadable() throws Exception {
-        assertEquals(Long.MAX_VALUE, LocationRetention.oldestUploadableTime(TrackingSchedule.fromJson("[]"), NOW));
+    public void withAnEmptyListNothingIsUploadableOrKept() throws Exception {
+        TrackingSchedule s = TrackingSchedule.fromJson("[]");
+
+        assertFalse(LocationRetention.isUploadable(s, NOW - 1, NOW));
+        assertFalse(LocationRetention.isKept(s, NOW - 1, NOW));
     }
 }

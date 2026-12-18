@@ -318,6 +318,44 @@ public class UnsentLocationUploadTest {
         assertEquals(0, count(BackgroundLocation.POST_PENDING));
     }
 
+    // A stale schedule (list expired): the fixes are held but not sent. Only the app's fresh
+    // windows can put them back into an open window, and then they are uploaded.
+    @Test
+    public void heldFixesAreUploadedOnlyAfterAFreshPushPutsThemInAnOpenWindow() throws Exception {
+        long now = System.currentTimeMillis();
+        setWindow(now - 3L * 3_600_000L, now - 1_200_000L);
+        storeUnsent(T + 1_000L);
+        PostLocationTask stale = task();
+        stale.flushPending();
+        stale.shutdown(10);
+        assertEquals("expired list: nothing sent", 0, bodies.size());
+        assertEquals("but kept", 1, count(BackgroundLocation.SYNC_PENDING));
+
+        com.marianhello.bgloc.schedule.ScheduleEvaluator.saveWindows(RuntimeEnvironment.application,
+                "[{\"start\":" + (now - 3_600_000L) + ",\"end\":" + (now + 3_600_000L) + "}]", 7L, dao);
+        PostLocationTask fresh = task();
+        fresh.flushPending();
+        fresh.shutdown(10);
+
+        assertEquals(1, bodies.size());
+        assertEquals(0, count(BackgroundLocation.SYNC_PENDING));
+    }
+
+    // A fix stamped after the open window's end (clock set back) is not this window's fix.
+    @Test
+    public void aFixStampedAfterTheWindowEndIsDeletedNotUploaded() throws Exception {
+        long now = System.currentTimeMillis();
+        setWindow(now - 3_600_000L, now + 3_600_000L);
+        storeUnsent(now + 2L * 3_600_000L);
+        PostLocationTask task = task();
+
+        task.flushPending();
+        task.shutdown(10);
+
+        assertEquals(0, bodies.size());
+        assertEquals(0, count(BackgroundLocation.SYNC_PENDING));
+    }
+
     private PostLocationTask task() {
         PostLocationTask task = new PostLocationTask(dao,
                 Mockito.mock(PostLocationTask.PostLocationTaskListener.class),
@@ -337,9 +375,9 @@ public class UnsentLocationUploadTest {
             }
 
             @Override
-            public long oldestUploadableTime() {
-                return com.marianhello.bgloc.schedule.LocationRetention.oldestUploadableTime(
-                        TrackingScheduleStore.load(RuntimeEnvironment.application), System.currentTimeMillis());
+            public boolean isUploadable(long fixTimeMs) {
+                return com.marianhello.bgloc.schedule.LocationRetention.isUploadable(
+                        TrackingScheduleStore.load(RuntimeEnvironment.application), fixTimeMs, System.currentTimeMillis());
             }
         });
         return task;

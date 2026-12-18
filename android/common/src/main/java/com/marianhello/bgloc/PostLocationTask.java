@@ -59,10 +59,10 @@ public class PostLocationTask {
         boolean isUploadAllowed();
 
         /**
-         * Fixes taken before this time belong to an earlier tracking window: they are deleted
+         * False for a fix that was not taken in the tracking window open now: it is deleted
          * unsent (see LocationRetention). Only asked while isUploadAllowed() is true.
          */
-        long oldestUploadableTime();
+        boolean isUploadable(long fixTimeMs);
     }
 
     private volatile UploadGuard mUploadGuard;
@@ -176,9 +176,9 @@ public class PostLocationTask {
             mLocationDAO.deleteLocationById(locationId);
             return;
         }
-        if (guard != null && location.getTime() < guard.oldestUploadableTime()) {
-            // Taken before the current window opened (e.g. a cached fix): never uploaded.
-            logger.debug("Dropping location taken before the current tracking window");
+        if (guard != null && !guard.isUploadable(location.getTime())) {
+            // Not taken in the open window (e.g. a cached fix): never uploaded.
+            logger.debug("Dropping location taken outside the current tracking window");
             mLocationDAO.deleteLocationById(locationId);
             return;
         }
@@ -221,13 +221,12 @@ public class PostLocationTask {
         if (guard != null && !guard.isUploadAllowed()) {
             return false;
         }
-        long oldest = guard != null ? guard.oldestUploadableTime() : Long.MIN_VALUE;
         List<BackgroundLocation> pending = new ArrayList<BackgroundLocation>();
         for (BackgroundLocation stored : mLocationDAO.getValidLocations()) {
             if (stored.getStatus() != BackgroundLocation.SYNC_PENDING) {
                 continue;
             }
-            if (stored.getTime() < oldest) {
+            if (guard != null && !guard.isUploadable(stored.getTime())) {
                 // An earlier window's fix (e.g. yesterday's): deleted, never uploaded today.
                 mLocationDAO.deleteLocationById(stored.getLocationId());
             } else {

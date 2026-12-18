@@ -255,9 +255,9 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
             }
 
             @Override
-            public long oldestUploadableTime() {
-                long now = System.currentTimeMillis();
-                return LocationRetention.oldestUploadableTime(TrackingScheduleStore.load(LocationServiceImpl.this), now);
+            public boolean isUploadable(long fixTimeMs) {
+                return LocationRetention.isUploadable(TrackingScheduleStore.load(LocationServiceImpl.this),
+                        fixTimeMs, System.currentTimeMillis());
             }
         });
 
@@ -688,10 +688,10 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
     }
 
     /**
-     * Outside working hours: stop collecting, delete the fixes that can no longer be uploaded
-     * (see LocationRetention: all of them at a window end, none of the current window when
-     * the standby comes inside one), remove the foreground notification and wake up again
-     * at the next window start.
+     * Outside working hours: stop collecting, delete the fixes that are not kept (see
+     * LocationRetention: all of them at a window end; none of the current window when the
+     * standby comes inside one; held when the window list has expired), remove the foreground
+     * notification and wake up again at the next window start.
      * Does not call stop(): the schedule stays armed. Must run on the service handler thread.
      */
     private synchronized void enterStandby(TrackingSchedule schedule) {
@@ -705,8 +705,13 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
                 mProvider.onStop();
             }
             ReminderHelper.cancel(this);
-            purgeExpiredLocations(schedule, now);
+            Long heldExpiry = purgeExpiredLocations(schedule, now);
             mPostLocationTask.clearQueue();
+            if (heldExpiry != null) {
+                logger.info("Tracking windows expired: stored locations are held until the app confirms the schedule");
+                // No next window to wake up for: wake up to delete them at 24 hours.
+                ScheduleAlarm.scheduleAt(this, heldExpiry);
+            }
         } finally {
             answerPendingForegroundStart();
             stopForeground(true);
@@ -771,15 +776,20 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
         mForegroundStartPending = false;
     }
 
-    /** Retention pass; a storage failure must never break a start or a standby. */
-    private void purgeExpiredLocations(TrackingSchedule schedule, long now) {
+    /**
+     * Retention pass; a storage failure must never break a start or a standby.
+     * @return when the oldest held fix reaches 24 hours (see LocationRetention), or null.
+     */
+    private Long purgeExpiredLocations(TrackingSchedule schedule, long now) {
         try {
             int deleted = LocationRetention.purge(mLocationDAO, schedule, now);
             if (deleted > 0) {
                 logger.info("Deleted {} stored locations that can no longer be uploaded", deleted);
             }
+            return LocationRetention.nextHeldExpiry(mLocationDAO, schedule, now);
         } catch (RuntimeException e) {
             logger.error("Deleting expired stored locations failed", e);
+            return null;
         }
     }
 
@@ -802,8 +812,12 @@ public class LocationServiceImpl extends Service implements ProviderDelegate, Lo
             } else {
                 // Already in standby (the command raced with it): only re-arm the alarm.
                 // Sent with startService(), so there is no startForeground() obligation.
-                ScheduleAlarm.scheduleAt(this, schedule.nextWindowStart(now));
-                purgeExpiredLocations(schedule, now);
+                Long next = schedule.nextWindowStart(now);
+                ScheduleAlarm.scheduleAt(this, next);
+                Long heldExpiry = purgeExpiredLocations(schedule, now);
+                if (next == null && heldExpiry != null) {
+                    ScheduleAlarm.scheduleAt(this, heldExpiry);
+                }
                 // stopSelf(startId): a start queued behind this command keeps the service.
                 stopSelf(mCommandStartId);
             }

@@ -581,9 +581,8 @@ public class TrackingStopTest {
     private static final long DAY = 24L * 3_600_000L;
 
     // An overdue window-end alarm evaluated against an expired list (the emulator case: clock
-    // moved past the last pushed window). Every stored fix was taken in a window that has
-    // ended, so none may be uploaded later: they are deleted. Native stays armed and the app's
-    // next windows push starts tracking again.
+    // moved months past the last pushed window). The stored fixes are older than 24 hours, so
+    // they are deleted. Native stays armed and the app's next windows push starts tracking again.
     @Test
     public void anOverdueAlarmOnAnExpiredListDeletesTheEndedWindowsFixesAndAJsPushResumes() throws Exception {
         LocationServiceImpl service = startableService();
@@ -668,6 +667,110 @@ public class TrackingStopTest {
 
         assertEquals(2, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
         assertEquals(1, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.DELETED));
+    }
+
+    // ---- stale schedule: fixes are held until the app confirms the schedule ----
+
+    /** The evaluation as the service runs it (the receiver's own path needs the content provider). */
+    private static void evaluateInService(LocationServiceImpl service) throws Exception {
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.EVALUATE_SCHEDULE).build());
+    }
+
+    /** Expired list (ended an hour ago), two recent fixes, then the stale alarm's evaluation. */
+    private LocationDAO standbyOnAnExpiredList(LocationServiceImpl service, long now) throws Exception {
+        LocationDAO dao = realDao(service);
+        PostLocationTask post = idlePostTask(dao);
+        setField(service, "mLocationDAO", dao);
+        setField(service, "mPostLocationTask", post);
+        TrackingScheduleStore.save(service, windowJson(now - 9 * 3_600_000L, now - 3_600_000L), 7L);
+        TrackingScheduleStore.setArmed(service, true);
+        storeFix(dao, now - 2 * 3_600_000L, true);
+        storeFix(dao, now - 5_400_000L, true);
+        setRunning(true);
+        runCommand(service, new LocationServiceIntentBuilder(RuntimeEnvironment.application)
+                .setCommand(CommandId.EVALUATE_SCHEDULE).build());
+        post.shutdown(5);
+        assertFalse("standby", LocationServiceImpl.isRunning());
+        return dao;
+    }
+
+    @Test
+    public void aStaleAlarmOnAnExpiredListHoldsTheFixesAndUploadsNothing() throws Exception {
+        LocationServiceImpl service = startableService();
+        long now = System.currentTimeMillis();
+
+        LocationDAO dao = standbyOnAnExpiredList(service, now);
+
+        assertEquals("held", 2, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+        assertFalse("not uploadable", TrackingScheduleStore.isUploadAllowed(service, System.currentTimeMillis()));
+        assertEquals("wakes up when the oldest held fix is 24 hours old",
+                now - 2 * 3_600_000L + DAY + 1L, nextAlarmAt(service));
+    }
+
+    @Test
+    public void onceTheAppConfirmsTheWindowEndedTheHeldFixesAreDeleted() throws Exception {
+        LocationServiceImpl service = startableService();
+        long now = System.currentTimeMillis();
+        LocationDAO dao = standbyOnAnExpiredList(service, now);
+
+        ScheduleEvaluator.saveWindows(service, windowJson(now + DAY, now + DAY + 3_600_000L), 7L, dao);
+        evaluateInService(service);
+
+        assertEquals(0, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+        assertEquals(now + DAY, nextAlarmAt(service));
+    }
+
+    @Test
+    public void aFreshPushInsideAWindowKeepsOnlyThatWindowsHeldFixes() throws Exception {
+        LocationServiceImpl service = startableService();
+        long now = System.currentTimeMillis();
+        LocationDAO dao = standbyOnAnExpiredList(service, now);
+        // The window really opened 100 minutes ago: one held fix is older than that.
+        ScheduleEvaluator.saveWindows(service, windowJson(now - 6_000_000L, now + 3_600_000L), 7L, dao);
+        // The retention pass of the start that follows the push (the restart itself:
+        // anOverdueAlarmOnAnExpiredList...AJsPushResumes).
+        com.marianhello.bgloc.schedule.LocationRetention.purge(dao, TrackingScheduleStore.load(service), System.currentTimeMillis());
+
+        assertEquals("the fix from before this window is gone", 1,
+                countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+    }
+
+    @Test
+    public void anotherUsersPushDeletesTheHeldFixes() throws Exception {
+        LocationServiceImpl service = startableService();
+        long now = System.currentTimeMillis();
+        LocationDAO dao = standbyOnAnExpiredList(service, now);
+
+        ScheduleEvaluator.saveWindows(service, windowJson(now - 3 * 3_600_000L, now + 3_600_000L), 8L, dao);
+
+        assertEquals(0, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+    }
+
+    // The app is never opened: held fixes still go at 24 hours, and then no alarm stays armed.
+    @Test
+    public void heldFixesAreDeletedAt24HoursAndTheSweepAlarmEndsWithThem() throws Exception {
+        LocationServiceImpl service = startableService();
+        LocationDAO dao = realDao(service);
+        setField(service, "mLocationDAO", dao);
+        long now = System.currentTimeMillis();
+        TrackingScheduleStore.save(service, windowJson(now - 40 * 3_600_000L, now - 22 * 3_600_000L), 7L);
+        TrackingScheduleStore.setArmed(service, true);
+        storeFix(dao, now - 25 * 3_600_000L, true);
+        long younger = now - 23 * 3_600_000L;
+        long youngerId = storeFix(dao, younger, true);
+        setRunning(false);
+
+        evaluateInService(service);
+
+        assertEquals(1, countWithStatus(dao, com.marianhello.bgloc.data.BackgroundLocation.SYNC_PENDING));
+        assertEquals(younger + DAY + 1L, nextAlarmAt(service));
+
+        dao.deleteLocationById(youngerId); // what the sweep does an hour later
+        evaluateInService(service);
+
+        ShadowAlarmManager alarms = Shadow.extract(service.getSystemService(Context.ALARM_SERVICE));
+        org.junit.Assert.assertNull("nothing held, no alarm", alarms.peekNextScheduledAlarm());
     }
 
     // Privacy: unsent fixes of a previous user (session expired, someone else logged in) must

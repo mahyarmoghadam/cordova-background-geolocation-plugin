@@ -39,10 +39,11 @@ public final class ScheduleEvaluator {
         if (schedule.isExpired(now)) {
             logger.warn("Tracking windows expired (clock past the last window): waiting for new windows from the app");
         }
+        Long heldExpiry = null;
         if (!LocationServiceImpl.isRunning()) {
             // A running service does this itself (start, standby). Fixes whose window has ended
             // are deleted, never uploaded in a later one.
-            purgeExpiredLocations(context, schedule, now);
+            heldExpiry = purgeExpiredLocations(context, schedule, now);
         }
 
         if (!TrackingScheduleStore.isArmed(context)) {
@@ -73,7 +74,9 @@ public final class ScheduleEvaluator {
                     context.startService(intent);
                 }
             } else {
-                ScheduleAlarm.scheduleAt(context, schedule.nextWindowStart(now));
+                Long next = schedule.nextWindowStart(now);
+                // Expired list: no next window. Wake up to delete held fixes at 24 hours.
+                ScheduleAlarm.scheduleAt(context, next != null ? next : heldExpiry);
             }
         } catch (RuntimeException e) {
             // e.g. ForegroundServiceStartNotAllowedException when the alarm was not exact.
@@ -87,14 +90,18 @@ public final class ScheduleEvaluator {
         }
     }
 
-    private static void purgeExpiredLocations(Context context, TrackingSchedule schedule, long now) {
+    /** @return when the oldest held fix reaches 24 hours (see LocationRetention), or null. */
+    private static Long purgeExpiredLocations(Context context, TrackingSchedule schedule, long now) {
         try {
-            int deleted = LocationRetention.purge(DAOFactory.createLocationDAO(context), schedule, now);
+            com.marianhello.bgloc.data.LocationDAO dao = DAOFactory.createLocationDAO(context);
+            int deleted = LocationRetention.purge(dao, schedule, now);
             if (deleted > 0) {
                 logger.info("Deleted {} stored locations that can no longer be uploaded", deleted);
             }
+            return LocationRetention.nextHeldExpiry(dao, schedule, now);
         } catch (RuntimeException e) {
             logger.error("Deleting expired stored locations failed", e);
+            return null;
         }
     }
 
